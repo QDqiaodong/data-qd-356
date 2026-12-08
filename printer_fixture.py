@@ -24,13 +24,24 @@ class Printer:
         self.motor = asyncio.Lock()
         self.phases = {}
         self.faults = {}
+        # (job, token) pairs whose in-flight attempt was neutralized by a
+        # cancel. A cancel voids one attempt of one job, not the job forever:
+        # a later attempt carrying a new token may still print, while the
+        # released old gate cannot replay its already-terminal token into a
+        # second sheet. Tokens are scoped per job because every job numbers its
+        # own attempts from one.
         self.cancels = set()
+        # Most recent token seen for each job, so a job-only cancel can void
+        # exactly the attempt currently held in the gate.
+        self.latest_token = {}
         # Per-job token that already reached a terminal state (a physical
         # sheet or a cancellation). A replayed token never ejects again.
         self.terminal_tokens = {}
 
     async def print_label(self, job, text, token=None):
         async with self.motor:
+            if token is not None:
+                self.latest_token[job] = token
             if token is not None and self.terminal_tokens.get(job) == token:
                 # The previous attempt already produced paper or was canceled.
                 # Replaying the same token must never eject a second sheet.
@@ -40,8 +51,9 @@ class Printer:
             phase, gate, drop = self.faults.get(job, (None, None, False))
             if phase == "before":
                 await gate.wait()
-            if job in self.cancels or (token is not None
-                                       and self.terminal_tokens.get(job) == token):
+            if (token is not None and (job, token) in self.cancels) or (
+                    token is not None
+                    and self.terminal_tokens.get(job) == token):
                 if token is not None:
                     self.terminal_tokens[job] = token
                 self.phases[job] = "canceled"
@@ -78,8 +90,17 @@ class Printer:
                                               message.get("token"))
             if operation == "observe" and set(message) == {"op", "job"}:
                 return {"ok": True, "phase": self.phases.get(job, "unseen")}
-            if operation == "cancel" and set(message) == {"op", "job"}:
-                self.cancels.add(job)
+            if operation == "cancel" and (
+                    set(message) == {"op", "job"}
+                    or set(message) == {"op", "job", "token"}):
+                token = message.get("token")
+                if token is None:
+                    # Job-only form: void the most recent attempt on this job.
+                    token = self.latest_token.get(job)
+                if token is not None:
+                    # Void the specific attempt of this job, not other jobs that
+                    # happen to reuse the same per-job token number.
+                    self.cancels.add((job, token))
                 if job in self.faults:
                     self.faults[job][1].set()
                 return {"ok": True}

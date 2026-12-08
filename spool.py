@@ -19,6 +19,8 @@ from wire import ProtocolError, exchange, identifier, label, serve
 
 MAX_ACTIVE = 32
 MAX_JOBS = 512
+MAX_KIT_PARTS = 8
+MIN_KIT_PARTS = 2
 WATCH_INTERVAL = 0.02
 
 
@@ -37,6 +39,12 @@ class Job:
     attempts: int = 0
     collector: str | None = None
     accounted: bool = False
+    kit: str | None = None
+    priority: str | None = None
+    # Printer generation whose process last received a command for this job.
+    # A command that may still eject paper is never retried inside the same
+    # process; only a restarted (higher-generation) process is offered it again.
+    last_attempt_gen: int = -1
 
     @property
     def label(self):
@@ -44,6 +52,32 @@ class Job:
 
     def response(self):
         return {"ok": True, "job": self.job, "state": self.state, "receipt": self.receipt}
+
+
+@dataclass
+class Kit:
+    """An ordered set of member jobs that must be delivered as one tearable unit."""
+
+    kit: str
+    members: list
+    labels: dict
+    printer: str
+    state: str = "pending"
+    receipt: dict | None = None
+    spoiled: list = field(default_factory=list)
+    collector: str | None = None
+
+    def parts(self):
+        return [(job_id, self.labels[job_id]) for job_id in self.members]
+
+    def response(self):
+        return {
+            "ok": True,
+            "kit": self.kit,
+            "state": self.state,
+            "receipt": self.receipt,
+            "spoiled": [dict(entry) for entry in self.spoiled],
+        }
 
 
 @dataclass
@@ -58,6 +92,9 @@ class Device:
     seen: int = 0
     buffer: bytes = b""
     sheets: int = 0
+    # Kit id currently being drained inline by this device's worker. Only one
+    # queued anchor may drive a kit at a time; stale duplicate entries no-op.
+    draining_kit: str | None = None
 
 
 class Spool:
@@ -78,6 +115,7 @@ class Spool:
             self.device = next(entry["printer"] for entry in devices
                                if entry["socket"] == initial)
         self.jobs = {}
+        self.kits = {}
         self.active = 0
         # Physical sheets observed in the journals, keyed by job id.
         self.physical = {}
@@ -92,29 +130,164 @@ class Spool:
         operation = message.get("op")
         if operation == "health" and set(message) == {"op"}:
             return {"ok": True, "active": self.active}
+        if operation == "printers" and self.dual and set(message) == {"op"}:
+            return {"ok": True, "printers": [
+                {"printer": name, "online": self.devices[name].online}
+                for name in self.order]}
         if operation == "switch" and self.dual and set(message) == {"op", "printer"}:
             return await self.switch(message["printer"])
         if operation == "pickup" and self.dual and \
                 set(message) == {"op", "job", "printer", "sheet", "collector"}:
             return self.pickup(message)
+        if self.dual and operation == "kit_submit":
+            return self.kit_submit(message)
+        if self.dual and operation == "kit_status" and set(message) == {"op", "kit"}:
+            return self.kit_status(message["kit"])
+        if self.dual and operation == "kit_pickup" and \
+                set(message) == {"op", "kit", "printer", "first", "count", "collector"}:
+            return self.kit_pickup(message)
         job_id = message.get("job")
         if not identifier(job_id):
             return error("bad_request")
         job = self.jobs.get(job_id)
         if operation == "status" and set(message) == {"op", "job"}:
             return job.response() if job else error("unknown_job")
-        text = message.get("label")
-        if operation != "submit" or set(message) != {"op", "job", "label"} or not label(text):
+        if operation != "submit":
+            return error("bad_request")
+        keys = set(message)
+        if keys not in ({"op", "job", "label"},
+                        {"op", "job", "label", "priority"}) \
+                or not label(message.get("label")):
+            return error("bad_request")
+        priority = message.get("priority")
+        if ("priority" in message and not self.dual) \
+                or (self.dual and priority not in (None, "rush")):
             return error("bad_request")
         if job:
-            return job.response() if job.label == text else error("job_conflict")
+            return job.response() if job.label == message["label"] else error("job_conflict")
         if self.active >= MAX_ACTIVE or len(self.jobs) >= MAX_JOBS:
             return error("queue_full")
-        job = Job(job_id, text, target=self.device)
+        target = self.device
+        if self.dual and priority == "rush":
+            target = self._rush_target()
+        job = Job(job_id, message["label"], target=target, priority=priority)
         self.jobs[job_id] = job
         self.active += 1
         self._enqueue(job)
         return job.response()
+
+    # ------------------------------------------------------------------ kits
+
+    def _pending_kit(self):
+        for kit in self.kits.values():
+            if kit.state == "pending":
+                return kit
+        return None
+
+    def _valid_parts(self, parts):
+        if not isinstance(parts, list) or not MIN_KIT_PARTS <= len(parts) <= MAX_KIT_PARTS:
+            return False
+        if not all(isinstance(part, dict) and set(part) == {"job", "label"}
+                   for part in parts):
+            return False
+        job_ids = [part["job"] for part in parts]
+        if not all(identifier(job_id) for job_id in job_ids):
+            return False
+        if not all(label(part["label"]) for part in parts):
+            return False
+        return len(set(job_ids)) == len(job_ids)
+
+    def kit_submit(self, message):
+        if set(message) != {"op", "kit", "parts"}:
+            return error("bad_request")
+        kit_id, parts = message["kit"], message["parts"]
+        if not identifier(kit_id) or not self._valid_parts(parts):
+            return error("bad_request")
+        ordered = tuple((part["job"], part["label"]) for part in parts)
+        existing = self.kits.get(kit_id)
+        if existing is not None:
+            # Same kit number and identical ordered content is a pure retry.
+            if tuple(existing.parts()) == ordered:
+                return existing.response()
+            return error("job_conflict")
+        # Members share the ordinary job identity space.
+        for job_id, label_text in ordered:
+            job = self.jobs.get(job_id)
+            if job is not None and job.label != label_text:
+                return error("job_conflict")
+        if any(self.jobs.get(job_id) is not None for job_id, _ in ordered):
+            return error("job_conflict")
+        if self._pending_kit() is not None:
+            # At most one unfinished kit at a time; everything or nothing.
+            return error("queue_full")
+        if self.active + len(ordered) > MAX_ACTIVE \
+                or len(self.jobs) + len(ordered) > MAX_JOBS:
+            return error("queue_full")
+        kit = Kit(kit_id, [job_id for job_id, _ in ordered],
+                  {job_id: label_text for job_id, label_text in ordered},
+                  self.device)
+        self.kits[kit_id] = kit
+        # All-or-nothing admission: register and enqueue the members together.
+        for job_id, label_text in ordered:
+            job = Job(job_id, label_text, target=self.device, kit=kit_id)
+            self.jobs[job_id] = job
+            self.active += 1
+            self._enqueue(job)
+        return kit.response()
+
+    def kit_status(self, kit_id):
+        if not identifier(kit_id):
+            return error("bad_request")
+        kit = self.kits.get(kit_id)
+        if kit is None:
+            return error("unknown_kit")
+        return kit.response()
+
+    def kit_pickup(self, message):
+        kit_id, printer = message["kit"], message["printer"]
+        first, count, collector = message["first"], message["count"], message["collector"]
+        if not (identifier(kit_id) and identifier(printer) and identifier(collector)
+                and type(first) is int and first > 0
+                and type(count) is int and count > 0):
+            return error("bad_request")
+        kit = self.kits.get(kit_id)
+        if kit is None:
+            return error("unknown_kit")
+        if kit.state != "printed" or kit.receipt is None:
+            return error("not_ready")
+        receipt = kit.receipt
+        if receipt["printer"] != printer or receipt["first"] != first \
+                or receipt["count"] != count:
+            return error("wrong_sheet")
+        if kit.collector is None:
+            kit.collector = collector
+        elif kit.collector != collector:
+            return error("picked_up")
+        # The winning collector's exact retry reproduces the same receipt.
+        return {
+            "ok": True,
+            "kit": kit_id,
+            "printer": printer,
+            "first": first,
+            "count": count,
+            "collector": kit.collector,
+        }
+
+    # ------------------------------------------------------------------ rush
+
+    def _device_has_pending(self, device):
+        for job in self.jobs.values():
+            if job.target == device.name and job.job not in self.physical \
+                    and job.state != "printed":
+                return True
+        return False
+
+    def _rush_target(self):
+        other = next(name for name in self.order if name != self.device)
+        target = self.devices[other]
+        if target.online and not self._device_has_pending(target):
+            return other
+        return self.device
 
     # ------------------------------------------------------------------ switch
 
@@ -131,8 +304,12 @@ class Spool:
             return {"ok": True, "printer": printer}
         old_device = self.devices[self.device]
         self.device = printer
+        # A pending kit follows the bench but never splits across machines.
+        kit = self._pending_kit()
+        if kit is not None and kit.printer == old_device.name:
+            await self._migrate_kit(kit, old_device, target)
         for job in list(self.jobs.values()):
-            if job.state == "printed" or job.job in self.physical:
+            if job.kit is not None or job.state == "printed" or job.job in self.physical:
                 continue
             if job.target != old_device.name:
                 continue
@@ -150,6 +327,59 @@ class Spool:
             self._offer(target, job)
         return {"ok": True, "printer": printer}
 
+    async def _migrate_kit(self, kit, old_device, target):
+        # Cancel anything the old printer process still holds for the kit.
+        # If even one held command cannot be neutralized the whole kit stays
+        # on the old machine: moving the other members would risk a split kit
+        # or a duplicate sheet once the stuck gate releases.
+        for job_id in kit.members:
+            job = self.jobs[job_id]
+            if job.in_flight and not await self._cancel(old_device, job):
+                # The held command cannot be neutralized, so the whole kit
+                # stays on the old machine rather than risk a split or a
+                # duplicate sheet. Reoffer it there: if the gate later releases
+                # the paper appears and the journal converges it, otherwise a
+                # process restart reprints with a fresh token.
+                job.state = "uncertain"
+                kit.printer = old_device.name
+                for member_id in kit.members:
+                    member = self.jobs[member_id]
+                    member.target = old_device.name
+                    member.last_attempt_gen = -1
+                    old_device.offered.discard(member_id)
+                    self._offer(old_device, member)
+                return
+            job.in_flight = False
+        produced = [job_id for job_id in kit.members if job_id in self.physical]
+        if produced:
+            # Void the partial prefix on the old journal before reprinting the
+            # whole kit on the new machine. A kit carries at most one spoiled
+            # prefix, so a later void replaces the earlier slot instead of
+            # accumulating a second range.
+            first = self.physical[produced[0]]["sheet"]
+            count = len(produced)
+            kit.spoiled = [{"printer": old_device.name,
+                            "first": first, "count": count}]
+            for job_id in produced:
+                del self.physical[job_id]
+                member = self.jobs[job_id]
+                member.receipt = None
+                member.state = "queued"
+                member.accounted = False
+        # Reprint the whole ordered set from the beginning on the new printer.
+        # The cancellation above proved the old printer's commands are dead, so
+        # the new printer process starts a fresh attempt generation. Force the
+        # reoffer: a member may still sit in the target's offered set from an
+        # earlier pass, and the dedupe guard would otherwise strand the kit.
+        kit.printer = target.name
+        for job_id in kit.members:
+            member = self.jobs[job_id]
+            member.target = target.name
+            member.state = "queued"
+            member.last_attempt_gen = -1
+            target.offered.discard(member.job)
+            self._offer(target, member)
+
     # ------------------------------------------------------------------ pickup
 
     def pickup(self, message):
@@ -161,6 +391,10 @@ class Spool:
         job = self.jobs.get(job_id)
         if job is None:
             return error("unknown_job")
+        if job.kit is not None:
+            # Kit members, their loose sheets and spoiled prefixes can never
+            # be collected through the single-sheet entrance.
+            return error("kit_only")
         record = self.physical.get(job_id)
         if record is None:
             return error("not_ready")
@@ -195,11 +429,13 @@ class Spool:
             device.queue.put_nowait(job)
 
     async def _cancel(self, device, job):
+        token = f"a{job.attempts}" if job.attempts else None
+        message = {"op": "cancel", "job": job.job}
+        if token is not None:
+            message["token"] = token
         try:
-            reply = await asyncio.wait_for(
-                exchange(device.socket, {"op": "cancel", "job": job.job}),
-                self.timeout,
-            )
+            reply = await asyncio.wait_for(exchange(device.socket, message),
+                                           self.timeout)
         except (OSError, TimeoutError, ProtocolError):
             return False
         return isinstance(reply, dict) and reply.get("ok") is True
@@ -223,7 +459,14 @@ class Spool:
         # A new process on the same socket and paper owns the journal again.
         # Every command the old process held is gone, so clear the in-flight
         # flag and reoffer the still-pending jobs assigned to it. Jobs whose
-        # paper has already appeared are skipped by the worker.
+        # paper has already appeared are skipped by the worker. A kit keeps its
+        # partial prefix on the original journal: the restarted process simply
+        # continues the same ordered set, so the completed kit is still one
+        # continuous, tearable range.
+            for kit in self.kits.values():
+                if kit.state == "pending" and kit.printer == device.name:
+                    for job_id in kit.members:
+                        self.jobs[job_id].last_attempt_gen = -1
         for job in self.jobs.values():
             if job.state == "printed" or job.job in self.physical:
                 continue
@@ -239,7 +482,36 @@ class Spool:
         job.in_flight = False
         if not job.accounted:
             job.accounted = True
-            self.active -= 1
+            if job.kit is None:
+                # Kit members keep their active slots until the whole kit is
+                # delivered, so an unfinished kit always counts against the
+                # pending-work limit.
+                self.active -= 1
+        if job.kit is not None:
+            self._maybe_complete_kit(self.kits[job.kit])
+
+    def _maybe_complete_kit(self, kit):
+        if kit.state == "printed":
+            return
+        records = [self.physical.get(job_id) for job_id in kit.members]
+        if any(record is None for record in records):
+            return
+        printer = records[0]["printer"]
+        if any(record["printer"] != printer for record in records):
+            raise RuntimeError(f"kit {kit.kit} split across printers")
+        sheets = [record["sheet"] for record in records]
+        # The worker drains a kit inline, so its sheets must be contiguous in
+        # submission order on the one journal. Anything else is a fatal paper
+        # inconsistency rather than a silently broken kit.
+        if sheets != list(range(sheets[0], sheets[0] + len(sheets))):
+            raise RuntimeError(f"kit {kit.kit} is not a contiguous sheet range")
+        kit.state = "printed"
+        kit.receipt = {"printer": printer, "first": sheets[0], "count": len(sheets)}
+        for job_id in kit.members:
+            member = self.jobs[job_id]
+            if member.accounted:
+                self.active -= 1
+                member.accounted = False
 
     # ------------------------------------------------------------------ workers
 
@@ -267,6 +539,70 @@ class Spool:
                 job.accounted = True
                 self.active -= 1
 
+    async def _print_attempt(self, device, job):
+        """One device command. Returns without raising; state converges via
+        the paper watcher when an acknowledgement is lost after output."""
+        job.attempts += 1
+        token = f"a{job.attempts}"
+        job.in_flight = True
+        job.last_attempt_gen = device.generation
+        if job.state == "queued":
+            job.state = "printing"
+        try:
+            reply = await asyncio.wait_for(
+                exchange(device.socket, {
+                    "op": "print", "job": job.job, "label": job.label, "token": token,
+                }),
+                self.timeout,
+            )
+        except (OSError, TimeoutError, ProtocolError):
+            reply = None
+        job.in_flight = False
+        if job.state == "printed" or job.job in self.physical:
+            return
+        if (
+            reply and reply.get("ok") is True and reply.get("job") == job.job
+            and reply.get("printer") == device.name
+            and type(reply.get("sheet")) is int and reply["sheet"] > 0
+        ):
+            self._finalize(job, {"printer": reply["printer"], "sheet": reply["sheet"]})
+        else:
+            # Uncertain: the command may still produce paper later (a held
+            # gate or a dropped acknowledgement). Never retry this attempt;
+            # a process restart or a later switch reoffers with a new token.
+            job.state = "uncertain"
+
+    async def _drain_kit(self, device, anchor):
+        # Drive the whole ordered kit through this one worker before any
+        # ordinary queued job, which is what makes its paper range contiguous.
+        kit = self.kits[anchor.kit]
+        if kit.printer != device.name or device.draining_kit == kit.kit:
+            # Another queued anchor already owns this kit's drain.
+            return
+        device.draining_kit = kit.kit
+        try:
+            for job_id in kit.members:
+                job = self.jobs[job_id]
+                if job.state == "printed" or job.job in self.physical:
+                    continue
+                if job.target != device.name or not device.online:
+                    # Ownership moved or the device vanished. Restart or switch
+                    # reoffers the remaining members.
+                    return
+                if job.last_attempt_gen == device.generation:
+                    # This printer process already received a command for this
+                    # member that may still eject paper. Never retry it here; a
+                    # restarted process (new generation) is offered the member.
+                    return
+                await self._print_attempt(device, job)
+                if job.state != "printed" and job.job not in self.physical:
+                    # The held or unanswered command blocks the kit until either
+                    # the paper appears (the watcher converges it) or the
+                    # printer process is restarted and reoffers the members.
+                    return
+        finally:
+            device.draining_kit = None
+
     async def _device_worker(self, device):
         while not self._shutdown.is_set():
             job = await device.queue.get()
@@ -277,34 +613,10 @@ class Spool:
                 # Ownership moved, or the device went away before we could
                 # print. Recovery or a later switch reoffers the job.
                 continue
-            job.attempts += 1
-            token = f"a{job.attempts}"
-            job.in_flight = True
-            if job.state == "queued":
-                job.state = "printing"
-            try:
-                reply = await asyncio.wait_for(
-                    exchange(device.socket, {
-                        "op": "print", "job": job.job, "label": job.label, "token": token,
-                    }),
-                    self.timeout,
-                )
-            except (OSError, TimeoutError, ProtocolError):
-                reply = None
-            job.in_flight = False
-            if job.state == "printed" or job.job in self.physical:
-                continue
-            if (
-                reply and reply.get("ok") is True and reply.get("job") == job.job
-                and reply.get("printer") == device.name
-                and type(reply.get("sheet")) is int and reply["sheet"] > 0
-            ):
-                self._finalize(job, {"printer": reply["printer"], "sheet": reply["sheet"]})
+            if job.kit is not None:
+                await self._drain_kit(device, job)
             else:
-                # Uncertain: the command may still produce paper later (a held
-                # gate or a dropped acknowledgement). Never retry this attempt;
-                # a process restart or a later switch reoffers with a new token.
-                job.state = "uncertain"
+                await self._print_attempt(device, job)
 
     async def _supervise(self):
         while not self._shutdown.is_set():
@@ -327,14 +639,18 @@ class Spool:
             if existing["printer"] != record["printer"] or existing["sheet"] != record["sheet"]:
                 raise RuntimeError(f"job {job_id} produced more than one physical sheet")
             return
+        job = self.jobs.get(job_id)
         self.physical[job_id] = {
             "printer": record["printer"],
             "sheet": record["sheet"],
             "label": label_text,
         }
-        job = self.jobs.get(job_id)
         if job is not None and job.state != "printed":
             self._finalize(job, {"printer": record["printer"], "sheet": record["sheet"]})
+        elif job is not None and job.kit is not None:
+            # A late journal record for an already-printed member still has to
+            # participate in the contiguous-range check for its kit.
+            self._maybe_complete_kit(self.kits[job.kit])
 
     async def _watch_paper(self, device):
         path = device.paper
