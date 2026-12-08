@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import subprocess
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -85,6 +86,118 @@ async def client(path):
 
 def read_paper(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+class DualBench:
+    """Two printer fixtures and one dual-device spool, with process control."""
+
+    def __init__(self, tmp, ack_timeout="0.6"):
+        self.tmp = Path(tmp)
+        self.spool_path = self.tmp / "spool.sock"
+        self.specs = {
+            "west": (self.tmp / "west.sock", self.tmp / "west.ndjson"),
+            "east": (self.tmp / "east.sock", self.tmp / "east.ndjson"),
+        }
+        self.ack_timeout = ack_timeout
+        self.children = {}
+        self.daemon = None
+        for socket_path, paper_path in self.specs.values():
+            paper_path.touch(exist_ok=True)
+
+    def config(self):
+        return [
+            {"printer": name, "socket": str(socket_path), "paper": str(paper_path)}
+            for name, (socket_path, paper_path) in self.specs.items()
+        ]
+
+    async def _wait_ready(self, path, child, log=None, seconds=6):
+        async with asyncio.timeout(seconds):
+            while True:
+                if child.returncode is not None:
+                    detail = log.read_text() if log and log.exists() else ""
+                    raise RuntimeError(
+                        f"service {path.name} exited with {child.returncode}\n{detail}")
+                try:
+                    reply = await exchange(path, {"op": "health"})
+                except OSError:
+                    await asyncio.sleep(0.02)
+                    continue
+                if reply and reply.get("ok"):
+                    return reply
+                await asyncio.sleep(0.02)
+
+    async def start_printer(self, name):
+        socket_path, paper_path = self.specs[name]
+        log = self.tmp / f"{name}.log"
+        handle = open(log, "wb")
+        self._logs = getattr(self, "_logs", {})
+        self._logs[name] = handle
+        self.children[name] = await asyncio.create_subprocess_exec(
+            sys.executable, "-B", ROOT / "printer_fixture.py",
+            "--socket", socket_path, "--name", name, "--paper", paper_path,
+            cwd=ROOT, stdout=handle, stderr=subprocess.STDOUT,
+        )
+        await self._wait_ready(socket_path, self.children[name], log)
+
+    async def stop_printer(self, name):
+        child = self.children.pop(name)
+        child.terminate()
+        await asyncio.wait_for(child.wait(), 4)
+
+    async def start_spool(self):
+        config_path = self.tmp / "devices.json"
+        config_path.write_text(json.dumps(self.config()), encoding="utf-8")
+        self.spool_log = self.tmp / "spool.log"
+        self._spool_log_handle = open(self.spool_log, "wb")
+        self.daemon = await asyncio.create_subprocess_exec(
+            sys.executable, "-B", ROOT / "spool.py",
+            "--socket", self.spool_path, "--device", str(self.specs["west"][0]),
+            "--devices", config_path, "--ack-timeout", self.ack_timeout,
+            stdout=self._spool_log_handle, stderr=subprocess.STDOUT, cwd=ROOT,
+        )
+        await self._wait_ready(self.spool_path, self.daemon, self.spool_log)
+
+    async def close(self):
+        for child in list(self.children.values()):
+            child.terminate()
+        if self.daemon is not None:
+            self.daemon.terminate()
+        for child in list(self.children.values()):
+            try:
+                await asyncio.wait_for(child.wait(), 3)
+            except TimeoutError:
+                child.kill()
+                await child.wait()
+        if self.daemon is not None:
+            try:
+                await asyncio.wait_for(self.daemon.wait(), 3)
+            except TimeoutError:
+                self.daemon.kill()
+                await self.daemon.wait()
+        handle = getattr(self, "_spool_log_handle", None)
+        if handle is not None:
+            handle.close()
+        for log_handle in getattr(self, "_logs", {}).values():
+            log_handle.close()
+
+
+@asynccontextmanager
+async def dual_bench(ack_timeout="0.6", start=("west",), keep=False):
+    import shutil
+    from tempfile import mkdtemp
+    tmp = mkdtemp(prefix="dual-labels-")
+    bench = DualBench(tmp, ack_timeout)
+    try:
+        for name in start:
+            await bench.start_printer(name)
+        await bench.start_spool()
+        yield bench
+    finally:
+        await bench.close()
+        if keep:
+            print(f"kept bench directory: {tmp}")
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 async def scenario():
