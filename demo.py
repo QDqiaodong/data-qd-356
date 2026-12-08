@@ -91,7 +91,7 @@ def read_paper(path):
 class DualBench:
     """Two printer fixtures and one dual-device spool, with process control."""
 
-    def __init__(self, tmp, ack_timeout="0.6"):
+    def __init__(self, tmp, ack_timeout="0.6", paper_state=None):
         self.tmp = Path(tmp)
         self.spool_path = self.tmp / "spool.sock"
         self.specs = {
@@ -99,8 +99,17 @@ class DualBench:
             "east": (self.tmp / "east.sock", self.tmp / "east.ndjson"),
         }
         self.ack_timeout = ack_timeout
+        # None keeps the original protocol (no handover). True uses a
+        # paper-state directory inside the bench tmp; a path uses that dir.
+        if paper_state is True:
+            self.paper_state = self.tmp / "paper-state"
+        elif paper_state is None:
+            self.paper_state = None
+        else:
+            self.paper_state = Path(paper_state)
         self.children = {}
         self.daemon = None
+        self._spool_log_handles = []
         for socket_path, paper_path in self.specs.values():
             paper_path.touch(exist_ok=True)
 
@@ -149,11 +158,18 @@ class DualBench:
         config_path.write_text(json.dumps(self.config()), encoding="utf-8")
         self.spool_log = self.tmp / "spool.log"
         self._spool_log_handle = open(self.spool_log, "wb")
-        self.daemon = await asyncio.create_subprocess_exec(
+        self._spool_log_handles.append(self._spool_log_handle)
+        command = [
             sys.executable, "-B", ROOT / "spool.py",
             "--socket", self.spool_path, "--device", str(self.specs["west"][0]),
             "--devices", config_path, "--ack-timeout", self.ack_timeout,
-            stdout=self._spool_log_handle, stderr=subprocess.STDOUT, cwd=ROOT,
+        ]
+        if self.paper_state is not None:
+            self.paper_state.mkdir(parents=True, exist_ok=True)
+            command += ["--paper-state", str(self.paper_state)]
+        self.daemon = await asyncio.create_subprocess_exec(
+            *command, cwd=ROOT,
+            stdout=self._spool_log_handle, stderr=subprocess.STDOUT,
         )
         await self._wait_ready(self.spool_path, self.daemon, self.spool_log)
 
@@ -174,19 +190,21 @@ class DualBench:
             except TimeoutError:
                 self.daemon.kill()
                 await self.daemon.wait()
-        handle = getattr(self, "_spool_log_handle", None)
-        if handle is not None:
-            handle.close()
+        for handle in getattr(self, "_spool_log_handles", []):
+            try:
+                handle.close()
+            except OSError:
+                pass
         for log_handle in getattr(self, "_logs", {}).values():
             log_handle.close()
 
 
 @asynccontextmanager
-async def dual_bench(ack_timeout="0.6", start=("west",), keep=False):
+async def dual_bench(ack_timeout="0.6", start=("west",), keep=False, paper_state=None):
     import shutil
     from tempfile import mkdtemp
     tmp = mkdtemp(prefix="dual-labels-")
-    bench = DualBench(tmp, ack_timeout)
+    bench = DualBench(tmp, ack_timeout, paper_state=paper_state)
     try:
         for name in start:
             await bench.start_printer(name)

@@ -14,6 +14,15 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from paper_handover import (
+    BATCH_MAX_SHEETS,
+    DIGEST_RE,
+    PAGE_SIZE,
+    PaperStateStore,
+    batch_sha256,
+    read_journal,
+    rewrite_journal_prefix_removed,
+)
 from wire import ProtocolError, exchange, identifier, label, serve
 
 
@@ -92,13 +101,18 @@ class Device:
     seen: int = 0
     buffer: bytes = b""
     sheets: int = 0
+    # Expected sheet number of the next record parsed from the current file
+    # generation. ``None`` anchors at the first record of the file, which is
+    # what allows a reclaimed journal to start at a suffix sheet number
+    # instead of always at one.
+    next_sheet: int | None = None
     # Kit id currently being drained inline by this device's worker. Only one
     # queued anchor may drive a kit at a time; stale duplicate entries no-op.
     draining_kit: str | None = None
 
 
 class Spool:
-    def __init__(self, initial, timeout, devices=None):
+    def __init__(self, initial, timeout, devices=None, paper_state=None):
         self.timeout = timeout
         self.dual = devices is not None
         self.initial_path = initial
@@ -114,6 +128,15 @@ class Spool:
             self.order = [entry["printer"] for entry in devices]
             self.device = next(entry["printer"] for entry in devices
                                if entry["socket"] == initial)
+        # ``--paper-state DIR`` enables the shift-handover protocol. The store
+        # holds only durable batch metadata; paper rows stay in the journals.
+        self.paper_store = (
+            PaperStateStore(Path(paper_state)) if paper_state is not None else None
+        )
+        if self.paper_store is not None and self.dual:
+            self.paper_store.sweep_temp_files(
+                device.paper.parent for device in self.devices.values()
+            )
         self.jobs = {}
         self.kits = {}
         self.active = 0
@@ -146,6 +169,9 @@ class Spool:
         if self.dual and operation == "kit_pickup" and \
                 set(message) == {"op", "kit", "printer", "first", "count", "collector"}:
             return self.kit_pickup(message)
+        if self.paper_store is not None and operation in (
+                "paper_close", "paper_page", "paper_ack", "paper_reclaim"):
+            return await self._paper_request(message, operation)
         job_id = message.get("job")
         if not identifier(job_id):
             return error("bad_request")
@@ -415,6 +441,200 @@ class Spool:
             "collector": job.collector,
         }
 
+    # ------------------------------------------------------------------ paper handover
+
+    async def _paper_request(self, message, operation):
+        if not isinstance(message, dict):
+            return error("bad_request")
+        printer = message.get("printer")
+        # An unconfigured or malformed printer is always bad_request; batch
+        # lookup errors only apply to a printer this spool actually manages.
+        if not identifier(printer) or printer not in self.devices:
+            return error("bad_request")
+        device = self.devices[printer]
+        state = self.paper_store.ensure_printer(printer)
+        if operation == "paper_close":
+            return self.paper_close(message, printer, device, state)
+        if operation == "paper_page":
+            return self.paper_page(message, printer, device, state)
+        if operation == "paper_ack":
+            return self.paper_ack(message, printer, state)
+        return await self.paper_reclaim(message, printer, device, state)
+
+    @staticmethod
+    def _is_int(value):
+        # bool is a subclass of int but is not a valid sheet/page number.
+        return type(value) is int
+
+    def paper_close(self, message, printer, device, state):
+        keys = set(message)
+        has_batch = "batch" in message
+        if keys != {"op", "printer", "batch", "through"} and \
+                keys != {"op", "printer", "through"}:
+            return error("bad_request")
+        through = message.get("through")
+        if not self._is_int(through):
+            return error("bad_request")
+        batch_id = message.get("batch") if has_batch else None
+        if has_batch and not identifier(batch_id):
+            return error("bad_request")
+
+        # An exact retry of a known close (same batch id and endpoint) returns
+        # the original bill, including across a sudden restart. A reused batch
+        # id with a different endpoint is a conflict.
+        if batch_id is not None:
+            known = self.paper_store.find(printer, batch_id, state)
+            if known is not None:
+                _location, record = known
+                if record["through"] == through:
+                    return self.paper_store.bill(record)
+                return error("batch_conflict")
+        else:
+            # Server-assigned id: a repeated parameter-only close while the
+            # same batch is open is the same sealing request.
+            open_batch = state["open"]
+            if open_batch is not None and open_batch["through"] == through:
+                return self.paper_store.bill(open_batch)
+            state["seq"] += 1
+            batch_id = f"pb{state['seq']:04d}"
+
+        # At most one unreclaimed batch per printer.
+        if state["open"] is not None:
+            return error("batch_conflict")
+
+        first = state["reclaimed_through"] + 1
+        count = through - first + 1
+        if not (1 <= count <= BATCH_MAX_SHEETS):
+            return error("bad_request")
+
+        # Paper numbers come from the physical journal; every sheet of the
+        # frozen span must really exist there (including records whose device
+        # acknowledgement is still stranded).
+        rows = read_journal(device.paper)
+        sheets = {row.get("sheet") for row in rows}
+        if through not in sheets or any(sheet not in sheets
+                                        for sheet in range(first, through + 1)):
+            return error("bad_request")
+        frozen = [row for row in rows if first <= row.get("sheet", 0) <= through]
+        if len(frozen) != count or any(
+                not isinstance(row, dict) or row.get("printer") != printer
+                or not identifier(row.get("job"))
+                or not isinstance(row.get("label"), str)
+                for row in frozen):
+            return error("bad_request")
+
+        record = {
+            "batch": batch_id,
+            "printer": printer,
+            "first": first,
+            "through": through,
+            "sha256": batch_sha256(frozen),
+            "state": "frozen",
+        }
+        state["open"] = record
+        self.paper_store.persist()
+        return self.paper_store.bill(record)
+
+    def paper_page(self, message, printer, device, state):
+        if set(message) != {"op", "printer", "batch", "after"}:
+            return error("bad_request")
+        batch_id, after = message.get("batch"), message.get("after")
+        if not identifier(batch_id) or not self._is_int(after):
+            return error("bad_request")
+        known = self.paper_store.find(printer, batch_id, state)
+        if known is None:
+            return error("unknown_batch")
+        location, batch = known
+        if location == "last":
+            # The batch's local prefix was already cleared.
+            return error("retired_batch")
+        first, through = batch["first"], batch["through"]
+        if after < first - 1 or after > through:
+            return error("bad_request")
+        rows = read_journal(device.paper)
+        picked = [row for row in rows
+                  if self._is_int(row.get("sheet"))
+                  and after < row["sheet"] <= through]
+        picked.sort(key=lambda row: row["sheet"])
+        picked = picked[:PAGE_SIZE]
+        return {
+            "ok": True,
+            "rows": [
+                {"printer": row["printer"], "sheet": row["sheet"],
+                 "job": row["job"], "label": row["label"]}
+                for row in picked
+            ],
+        }
+
+    def paper_ack(self, message, printer, state):
+        if set(message) != {"op", "printer", "batch", "sha256"}:
+            return error("bad_request")
+        batch_id, digest = message.get("batch"), message.get("sha256")
+        if not identifier(batch_id) or not isinstance(digest, str) \
+                or DIGEST_RE.fullmatch(digest) is None:
+            return error("bad_request")
+        known = self.paper_store.find(printer, batch_id, state)
+        if known is None:
+            return error("unknown_batch")
+        _location, batch = known
+        # Only the one whole-batch digest for this printer/batch is accepted.
+        if digest.lower() != batch["sha256"]:
+            return error("wrong_digest")
+        if batch.get("state") != "acked":
+            batch["state"] = "acked"
+            self.paper_store.persist()
+        return self.paper_store.bill(batch)
+
+    async def paper_reclaim(self, message, printer, device, state):
+        keys = set(message)
+        if keys != {"op", "printer", "batch"} and \
+                keys != {"op", "printer", "batch", "hold_after"}:
+            return error("bad_request")
+        batch_id = message.get("batch")
+        hold_after = message.get("hold_after", False)
+        if not identifier(batch_id) or type(hold_after) is not bool:
+            return error("bad_request")
+        known = self.paper_store.find(printer, batch_id, state)
+        if known is None:
+            return error("unknown_batch")
+        location, batch = known
+        if location == "last":
+            # Exact reclaim retry after the response was lost or the spool was
+            # restarted: the prefix is already gone and the echo is stable.
+            return self.paper_store.echo(batch)
+        if batch.get("state") != "acked":
+            return error("ack_required")
+
+        # Remove only this confirmed batch's prefix. Later sheets (and any
+        # output produced while the batch was open) are untouched. The
+        # journal keeps its original NDJSON format at the same path.
+        rewrite_journal_prefix_removed(device.paper, batch["through"])
+        self._resync_paper_watch(device)
+
+        state["reclaimed_through"] = batch["through"]
+        batch["state"] = "reclaimed"
+        state["last"] = batch
+        state["open"] = None
+        self.paper_store.persist()
+        reply = self.paper_store.echo(batch)
+
+        if hold_after:
+            # Simulate a lost response: the local prefix is already cleared
+            # and durable, but this connection's reply is withheld until the
+            # service exits. Every other connection is served normally because
+            # this handler only awaits and never touches the printer gate.
+            await asyncio.Event().wait()
+        return reply
+
+    def _resync_paper_watch(self, device):
+        # The reclaim rewrite replaced the journal file. Force the watcher to
+        # re-read from the new beginning and re-anchor its sheet sequence at
+        # the first retained record. Asyncio runs this synchronously between
+        # the watcher's poll iterations, so no read can race the replace.
+        device.seen = 0
+        device.buffer = b""
+        device.next_sheet = None
+
     # ------------------------------------------------------------------ helpers
 
     def _enqueue(self, job):
@@ -480,6 +700,17 @@ class Spool:
         job.state = "printed"
         job.receipt = dict(receipt)
         job.in_flight = False
+        if job.job not in self.physical:
+            # A successful device reply is emitted only after the fixture has
+            # fsynced the journal record, so the receipt is itself a physical
+            # sheet claim. Index it now: the paper watcher later confirms the
+            # same (printer, sheet), and a reclaim may have removed the row
+            # from the journal before the watcher's next scan.
+            self.physical[job.job] = {
+                "printer": receipt["printer"],
+                "sheet": receipt["sheet"],
+                "label": job.label_text,
+            }
         if not job.accounted:
             job.accounted = True
             if job.kit is None:
@@ -677,9 +908,16 @@ class Spool:
                 except ValueError as exc:
                     raise RuntimeError(f"invalid paper record on {device.name}") from exc
                 device.sheets += 1
-                if (not isinstance(record, dict) or record.get("printer") != device.name
-                        or record.get("sheet") != device.sheets):
+                if not isinstance(record, dict):
                     raise RuntimeError(f"paper journal for {device.name} has a missing sheet")
+                sheet = record.get("sheet")
+                if device.next_sheet is None:
+                    # First line of this file generation: a reclaimed journal
+                    # is a contiguous suffix and may start above sheet one.
+                    device.next_sheet = sheet
+                if record.get("printer") != device.name or sheet != device.next_sheet:
+                    raise RuntimeError(f"paper journal for {device.name} has a missing sheet")
+                device.next_sheet += 1
                 self._absorb_record(device, record)
             await asyncio.sleep(WATCH_INTERVAL)
 
@@ -755,7 +993,7 @@ def load_devices(path, initial_socket):
 
 async def main(args):
     devices = args.devices if isinstance(args.devices, list) else None
-    spool = Spool(args.device, args.ack_timeout, devices)
+    spool = Spool(args.device, args.ack_timeout, devices, args.paper_state)
     await spool.run(args.socket)
 
 
@@ -765,9 +1003,15 @@ if __name__ == "__main__":
     parser.add_argument("--device", required=True)
     parser.add_argument("--ack-timeout", type=float, default=2.0)
     parser.add_argument("--devices", default=None)
+    parser.add_argument(
+        "--paper-state", default=None,
+        help="directory for durable shift-handover batch state (enables paper_close/page/ack/reclaim)",
+    )
     args = parser.parse_args()
     if not math.isfinite(args.ack_timeout) or args.ack_timeout <= 0:
         parser.error("--ack-timeout must be finite and positive")
+    if args.paper_state is not None and not args.devices:
+        parser.error("--paper-state requires --devices (the two-machine spool)")
     if args.devices:
         try:
             args.devices = load_devices(args.devices, args.device)

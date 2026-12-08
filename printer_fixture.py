@@ -16,11 +16,24 @@ class Printer:
         self.paper.touch(exist_ok=True)
         self.sheet = 0
         with self.paper.open(encoding="utf-8") as records:
+            # The journal is normally a contiguous sequence starting at sheet
+            # one. After a handover reclaim the prefix is removed and the
+            # file is a contiguous suffix: anchor the per-printer counter at
+            # its last sheet so the next output keeps the global numbering.
+            expected = None
+            last_sheet = 0
             for line in records:
                 record = json.loads(line)
-                self.sheet += 1
-                if record["printer"] != name or record["sheet"] != self.sheet:
-                    raise ValueError("paper journal belongs to a different printer or has a missing sheet")
+                sheet = record["sheet"]
+                if record["printer"] != name or not isinstance(sheet, int) or sheet < 1:
+                    raise ValueError("paper journal belongs to a different printer")
+                if expected is None:
+                    expected = sheet
+                elif sheet != expected:
+                    raise ValueError("paper journal has a missing or non-contiguous sheet")
+                expected += 1
+                last_sheet = sheet
+            self.sheet = last_sheet
         self.motor = asyncio.Lock()
         self.phases = {}
         self.faults = {}
