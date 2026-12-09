@@ -4,6 +4,13 @@ With a single ``--device`` it keeps the original one-FIFO-worker behavior.
 With ``--devices`` it runs one worker per printer, supports online switching
 and reconciles every job against the physical paper journals so that each
 job ejects at most one sheet across both machines.
+
+With ``--rework-state DIR`` (two-device mode) it additionally runs the
+durable wrong-label rework protocol (``rework_begin``/``rework_status``/
+``rework_return``): ordinary text identities, pending tasks, paper positions
+and pickups survive a sudden restart; the old sheet stays locked until it is
+scanned back or proven never printed; the corrected replacement prints once
+on its designated machine only after release.
 """
 
 import argparse
@@ -25,6 +32,7 @@ from paper_handover import (
     read_journal,
     rewrite_journal_prefix_removed,
 )
+from rework_state import ReworkStore
 from raster import (
     CHUNK_MAX,
     RasterError,
@@ -41,6 +49,12 @@ MAX_JOBS = 512
 MAX_KIT_PARTS = 8
 MIN_KIT_PARTS = 2
 WATCH_INTERVAL = 0.02
+# How often the rework reconciliation discovers stranded old-paper evidence
+# and checks whether a held original attempt's device process is gone.
+REWORK_INTERVAL = 0.1
+# A fixture observe probe used by rework termination checks must stay short:
+# it only reads in-memory phase state and never waits on a print gate.
+REWORK_OBSERVE_TIMEOUT = 0.6
 # A raster print may parse/rotate a multi-megapixel image inside the fixture;
 # the ordinary ack timeout is tuned for tiny text labels and held gates.
 RASTER_COMMAND_TIMEOUT = 15.0
@@ -101,6 +115,12 @@ class Job:
     # A command that may still eject paper is never retried inside the same
     # process; only a restarted (higher-generation) process is offered it again.
     last_attempt_gen: int = -1
+    # Rework chain role. ``"original"`` marks a wrong-label order locked by a
+    # rework record (it is never printed or collected again);
+    # ``"replacement"`` marks the corrected order reserved by rework_begin
+    # (driven exclusively by the rework protocol until released).
+    rework_role: str | None = None
+    rework_link: str | None = None
 
     @property
     def label(self):
@@ -163,7 +183,8 @@ class Device:
 
 
 class Spool:
-    def __init__(self, initial, timeout, devices=None, paper_state=None):
+    def __init__(self, initial, timeout, devices=None, paper_state=None,
+                 rework_state=None):
         self.timeout = timeout
         self.dual = devices is not None
         self.initial_path = initial
@@ -188,8 +209,14 @@ class Spool:
             self.paper_store.sweep_temp_files(
                 device.paper.parent for device in self.devices.values()
             )
+        # ``--rework-state DIR`` enables durable cross-restart rework handling
+        # for ordinary text orders. None keeps the original in-memory behavior.
+        self.rework_store = (
+            ReworkStore(Path(rework_state)) if rework_state is not None else None
+        )
         self.jobs = {}
         self.kits = {}
+        self.reworks = {}
         self.active = 0
         # Physical sheets observed in the journals, keyed by job id.
         self.physical = {}
@@ -198,6 +225,8 @@ class Spool:
         # The single global in-flight raster upload. It is owned by exactly
         # one dispatch connection and is discarded on that connection close.
         self.active_upload: Upload | None = None
+        if self.rework_store is not None:
+            self._restore_rework_state()
 
     # ------------------------------------------------------------------ requests
 
@@ -228,6 +257,9 @@ class Spool:
         if self.paper_store is not None and operation in (
                 "paper_close", "paper_page", "paper_ack", "paper_reclaim"):
             return await self._paper_request(message, operation)
+        if self.rework_store is not None and operation in (
+                "rework_begin", "rework_status", "rework_return"):
+            return self._rework_request(message, operation)
         job_id = message.get("job")
         if not identifier(job_id):
             return error("bad_request")
@@ -246,6 +278,11 @@ class Spool:
                 or (self.dual and priority not in (None, "rush")):
             return error("bad_request")
         if job:
+            if job.rework_role == "replacement":
+                # A correction identity is reserved and driven by the rework
+                # protocol; the ordinary submit entrance never admits or
+                # replays it, even with the identical corrected label.
+                return error("job_conflict")
             return job.response() if job.label == message["label"] else error("job_conflict")
         if self.active >= MAX_ACTIVE or len(self.jobs) >= MAX_JOBS:
             return error("queue_full")
@@ -256,7 +293,388 @@ class Spool:
         self.jobs[job_id] = job
         self.active += 1
         self._enqueue(job)
+        self._save_rework_state()
         return job.response()
+
+    # ------------------------------------------------------------------ rework
+
+    def _restore_rework_state(self):
+        """Rebuild ordinary-text jobs and rework records from the snapshot.
+
+        Kit members and raster jobs are not part of the durable rework scope
+        (their in-memory protocol behavior is unchanged across restart).
+        Verified receipts are re-indexed as physical claims so a sheet whose
+        journal row was later removed by a handover reclaim stays known.
+        """
+        store = self.rework_store
+        for job_id, snap in store.jobs.items():
+            receipt = snap.get("receipt")
+            if receipt is not None and not (
+                    isinstance(receipt, dict)
+                    and identifier(receipt.get("printer"))
+                    and type(receipt.get("sheet")) is int and receipt["sheet"] > 0):
+                receipt = None
+            job = Job(
+                job_id,
+                str(snap.get("label", "")),
+                state=snap.get("state") if snap.get("state") in (
+                    "queued", "printing", "printed", "uncertain", "canceled")
+                else "queued",
+                receipt=dict(receipt) if receipt else None,
+                target=snap.get("target") if snap.get("target") in self.devices else self.device,
+                attempts=int(snap.get("attempts", 0) or 0),
+                collector=snap.get("collector")
+                if isinstance(snap.get("collector"), str) else None,
+                accounted=bool(snap.get("accounted", False)),
+                priority=snap.get("priority") if snap.get("priority") in (None, "rush") else None,
+                rework_role=snap.get("rework_role")
+                if snap.get("rework_role") in ("original", "replacement") else None,
+                rework_link=snap.get("rework_link")
+                if isinstance(snap.get("rework_link"), str) else None,
+            )
+            self.jobs[job_id] = job
+            if receipt is not None:
+                self.physical[job_id] = {
+                    "printer": receipt["printer"],
+                    "sheet": receipt["sheet"],
+                    "label": job.label_text,
+                }
+            if not job.accounted:
+                # Every restored unresolved ordinary job still holds one of
+                # the 32 pending-work slots.
+                self.active += 1
+        for job_id, record in store.reworks.items():
+            if isinstance(record, dict) and identifier(job_id) \
+                    and identifier(record.get("replacement")) \
+                    and identifier(record.get("printer")) \
+                    and record["printer"] in self.devices:
+                self.reworks[job_id] = record
+                # The rework record itself is durable old-paper evidence
+                # (it may outlive a reclaimed journal row); seed the physical
+                # index from it when the job snapshot has no receipt.
+                evidence = record.get("original")
+                if (isinstance(evidence, dict)
+                        and identifier(evidence.get("printer"))
+                        and type(evidence.get("sheet")) is int
+                        and evidence["sheet"] > 0
+                        and job_id not in self.physical):
+                    job = self.jobs.get(job_id)
+                    self.physical[job_id] = {
+                        "printer": evidence["printer"],
+                        "sheet": evidence["sheet"],
+                        "label": job.label_text if job is not None else "",
+                    }
+
+    def _job_snapshot(self, job):
+        return {
+            "job": job.job,
+            "label": job.label_text,
+            "state": job.state,
+            "receipt": dict(job.receipt) if job.receipt else None,
+            "target": job.target,
+            "attempts": job.attempts,
+            "collector": job.collector,
+            "accounted": job.accounted,
+            "priority": job.priority,
+            "rework_role": job.rework_role,
+            "rework_link": job.rework_link,
+        }
+
+    def _save_rework_state(self):
+        """Persist the ordinary-job identity space and all rework records."""
+        if self.rework_store is None:
+            return
+        self.rework_store.jobs = {
+            job_id: self._job_snapshot(job)
+            for job_id, job in self.jobs.items()
+            if job.kit is None and job.raster is None
+        }
+        self.rework_store.reworks = self.reworks
+        try:
+            self.rework_store.persist()
+        except OSError:
+            # Durability failures must not crash the live service; the paper
+            # journals and in-memory state keep the walkthrough coherent.
+            pass
+
+    def _rework_request(self, message, operation):
+        if operation == "rework_begin":
+            return self.rework_begin(message)
+        if operation == "rework_status":
+            return self.rework_status(message)
+        return self.rework_return(message)
+
+    def rework_begin(self, message):
+        if not isinstance(message, dict) or set(message) != {
+                "op", "job", "replacement", "label", "printer"}:
+            return error("bad_request")
+        job_id = message["job"]
+        replacement = message["replacement"]
+        label_text = message["label"]
+        printer = message["printer"]
+        if not (identifier(job_id) and identifier(replacement)
+                and label(label_text) and identifier(printer)):
+            return error("bad_request")
+        if printer not in self.devices:
+            return error("bad_request")
+        original = self.jobs.get(job_id)
+        # Rework only applies to a plain-text original accepted in this mode.
+        # Kit members, raster jobs and correction orders are not originals.
+        if (original is None or original.kit is not None
+                or original.raster is not None
+                or original.rework_role == "replacement"):
+            return error("unknown_job")
+        known = self.reworks.get(job_id)
+        if known is not None:
+            # Exact retry reproduces the admission result; any changed content
+            # (new number, corrected label or designated machine) conflicts.
+            if (known["replacement"] == replacement
+                    and known["label"] == label_text
+                    and known["printer"] == printer):
+                return {"ok": True, "job": job_id, "replacement": replacement}
+            return error("job_conflict")
+        # First application ordering: an already-collected original is the
+        # strongest blocker, then identity collision, then capacity. The
+        # whole check-and-commit is synchronous on the event loop, so a
+        # concurrent first pickup either wins (collector set) or loses
+        # (this record is committed and pickup sees rework_locked).
+        if original.collector is not None:
+            return error("picked_up")
+        if replacement == job_id or self.jobs.get(replacement) is not None:
+            return error("job_conflict")
+        if self.active + 1 > MAX_ACTIVE or len(self.jobs) + 1 > MAX_JOBS:
+            return error("queue_full")
+        # Capture verified old-paper evidence right away. Even if a handover
+        # reclaim later removes the journal row, the rework record remembers
+        # exactly which {printer, sheet} must be scanned back.
+        evidence = None
+        physical = self.physical.get(job_id)
+        if physical is not None:
+            evidence = {"printer": physical["printer"], "sheet": physical["sheet"]}
+        record = {
+            "job": job_id,
+            "replacement": replacement,
+            "label": label_text,
+            "printer": printer,
+            "original": evidence,
+            "returned": None,
+            "return_result": None,
+            "released": False,
+            "release_reason": None,
+        }
+        self.reworks[job_id] = record
+        original.rework_role = "original"
+        original.rework_link = replacement
+        # Reserve the correction identity and one pending slot from now on,
+        # but do NOT enqueue it: release only happens after the old paper
+        # obligation is discharged or the original is proven never printed.
+        correction = Job(replacement, label_text, state="queued", target=printer,
+                         rework_role="replacement", rework_link=job_id)
+        self.jobs[replacement] = correction
+        self.active += 1
+        self._save_rework_state()
+        return {"ok": True, "job": job_id, "replacement": replacement}
+
+    def rework_status(self, message):
+        if not isinstance(message, dict) or set(message) != {"op", "job"} \
+                or not identifier(message.get("job")):
+            return error("bad_request")
+        job_id = message["job"]
+        record = self.reworks.get(job_id)
+        if record is None:
+            return error("unknown_rework")
+        # Cheap synchronous evidence convergence from the paper-watcher index;
+        # the background reconciliation handles device-termination probes.
+        if not record.get("released") and record.get("original") is None:
+            physical = self.physical.get(job_id)
+            if physical is not None:
+                record["original"] = {
+                    "printer": physical["printer"], "sheet": physical["sheet"]}
+                self._save_rework_state()
+        state = self._rework_state_name(record)
+        return {
+            "ok": True,
+            "job": job_id,
+            "replacement": record["replacement"],
+            "state": state,
+            "original": dict(record["original"]) if record.get("original") else None,
+        }
+
+    @staticmethod
+    def _rework_state_name(record):
+        if record.get("released"):
+            return "released"
+        if record.get("original") is not None and record.get("returned") is None:
+            return "return_required"
+        return "pending"
+
+    def rework_return(self, message):
+        if not isinstance(message, dict) or set(message) != {
+                "op", "job", "printer", "sheet"}:
+            return error("bad_request")
+        job_id = message["job"]
+        printer = message["printer"]
+        sheet = message["sheet"]
+        if not (identifier(job_id) and identifier(printer)
+                and type(sheet) is int and sheet > 0):
+            return error("bad_request")
+        record = self.reworks.get(job_id)
+        if record is None:
+            return error("unknown_rework")
+        # A correct scan is durable and its exact retry reproduces the echo,
+        # including after a sudden spool restart.
+        if record.get("return_result") is not None:
+            return dict(record["return_result"])
+        if not record.get("released") and record.get("original") is None:
+            physical = self.physical.get(job_id)
+            if physical is not None:
+                record["original"] = {
+                    "printer": physical["printer"], "sheet": physical["sheet"]}
+        evidence = record.get("original")
+        if evidence is None:
+            # The old sheet position is not yet verified: neither a missing
+            # acknowledgement nor an absent journal row proves no paper.
+            return error("not_ready")
+        if evidence["printer"] != printer or evidence["sheet"] != sheet:
+            return error("wrong_sheet")
+        result = {"ok": True, "job": job_id, "printer": printer, "sheet": sheet}
+        record["returned"] = {"printer": printer, "sheet": sheet}
+        record["return_result"] = dict(result)
+        self._release_correction(record, reason="returned")
+        self._save_rework_state()
+        return result
+
+    def _release_correction(self, record, reason):
+        """Mark the correction releasable and offer it to its fixed printer."""
+        record["released"] = True
+        record["release_reason"] = reason
+        correction = self.jobs.get(record["replacement"])
+        if correction is not None and correction.state not in ("printed",):
+            correction.state = "queued"
+        device = self.devices.get(record["printer"])
+        if device is not None and device.online and correction is not None:
+            self._offer(device, correction)
+
+    async def _observe_phase(self, device, job_id):
+        try:
+            reply = await asyncio.wait_for(
+                exchange(device.socket, {"op": "observe", "job": job_id}),
+                REWORK_OBSERVE_TIMEOUT,
+            )
+        except (OSError, TimeoutError, ProtocolError):
+            return None
+        if isinstance(reply, dict) and reply.get("ok") is True:
+            return reply.get("phase")
+        return None
+
+    async def _find_job_in_books(self, job_id):
+        """Directly inspect both current paper journals for one old job."""
+        for name in self.order:
+            device = self.devices[name]
+            try:
+                rows = await asyncio.to_thread(read_journal, device.paper)
+            except OSError:
+                continue
+            for row in rows:
+                if isinstance(row, dict) and row.get("job") == job_id:
+                    return {"printer": row.get("printer", name),
+                            "sheet": row.get("sheet")}
+        return None
+
+    async def _rework_reconcile(self):
+        """Converge every open rework record toward the release decision.
+
+        * Verified paper evidence (watcher index or a direct journal scan)
+          turns a pending record into ``return_required`` and is persisted.
+        * With no evidence, the correction is released without a scan only
+          when the original attempt is provably dead and the current device
+          process has no phase record for the job (a fixture restart or a
+          confirmed cancellation). A held gate still answering
+          ``before_output``/``after_output`` keeps the record pending.
+        * Released corrections are (re)offered to their fixed printer.
+        """
+        if self.rework_store is None:
+            return
+        changed = False
+        for record in list(self.reworks.values()):
+            job_id = record["job"]
+            if record.get("released"):
+                correction = self.jobs.get(record["replacement"])
+                device = self.devices.get(record["printer"])
+                # Only heal a correction that is still queued and has never
+                # been attempted. A printing/in-flight attempt or an
+                # uncertain attempt on this device generation must converge
+                # via the paper watcher or a device-restart reoffer, never
+                # via a periodic duplicate enqueue.
+                if (correction is not None and device is not None
+                        and device.online
+                        and correction.state == "queued"
+                        and not correction.in_flight
+                        and record["replacement"] not in self.physical):
+                    self._offer(device, correction)
+                continue
+            if record.get("returned") is not None:
+                continue
+            evidence = record.get("original")
+            if evidence is None:
+                physical = self.physical.get(job_id)
+                if physical is not None:
+                    evidence = {"printer": physical["printer"],
+                                "sheet": physical["sheet"]}
+                else:
+                    evidence = await self._find_job_in_books(job_id)
+            if evidence is not None:
+                if record.get("original") != evidence:
+                    record["original"] = evidence
+                    changed = True
+                continue
+            original = self.jobs.get(job_id)
+            if original is None or original.target not in self.devices:
+                continue
+            device = self.devices[original.target]
+            if not device.online:
+                if await self._probe(device):
+                    self._mark_online(device)
+            if not device.online:
+                # The old station is unreachable; its attempt may still print
+                # later, so the obligation stays unresolved.
+                continue
+            phase = await self._observe_phase(device, job_id)
+            if phase not in ("unseen", "canceled"):
+                # The live fixture process still knows the attempt (held gate
+                # or stranded after-output): the result is not determined.
+                continue
+            # The current device process has no live phase for this job and
+            # neither book contains its sheet: the old action terminated
+            # without paper and can never produce it again.
+            record["released"] = True
+            record["release_reason"] = "never_printed"
+            original.state = "canceled"
+            original.receipt = None
+            original.in_flight = False
+            if not original.accounted:
+                original.accounted = True
+                self.active -= 1
+            correction = self.jobs.get(record["replacement"])
+            if correction is not None:
+                correction.state = "queued"
+            target = self.devices[record["printer"]]
+            if target.online and correction is not None:
+                self._offer(target, correction)
+            changed = True
+        if changed:
+            self._save_rework_state()
+
+    async def _rework_loop(self):
+        while not self._shutdown.is_set():
+            await asyncio.sleep(REWORK_INTERVAL)
+            try:
+                await self._rework_reconcile()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Reconciliation must never take the dispatch service down.
+                continue
 
     # ------------------------------------------------------------------ raster
 
@@ -678,9 +1096,12 @@ class Spool:
             await self._migrate_kit(kit, old_device, target)
         for job in list(self.jobs.values()):
             if job.kit is not None or job.raster is not None \
-                    or job.state == "printed" or job.job in self.physical:
+                    or job.state == "printed" or job.state == "canceled" \
+                    or self._rework_job_blocked(job) or job.job in self.physical:
                 # A raster job's device and orientation were fixed at
-                # raster_end and a later switch never moves it.
+                # raster_end and a later switch never moves it. Rework-chain
+                # jobs stay on their evidence/designated machines and are
+                # never migrated, canceled or reprinted by a switch.
                 continue
             if job.target != old_device.name:
                 continue
@@ -696,6 +1117,7 @@ class Spool:
                 job.in_flight = False
             job.target = printer
             self._offer(target, job)
+        self._save_rework_state()
         return {"ok": True, "printer": printer}
 
     async def _migrate_kit(self, kit, old_device, target):
@@ -766,6 +1188,12 @@ class Spool:
             # Kit members, their loose sheets and spoiled prefixes can never
             # be collected through the single-sheet entrance.
             return error("kit_only")
+        if self.rework_store is not None and job_id in self.reworks:
+            # A rework original's physical sheet is locked: it must be swept
+            # back through rework_return (or proven never printed) before the
+            # corrected sheet is released. The old paper can never be handed
+            # to a collector through the original pickup entrance.
+            return error("rework_locked")
         record = self.physical.get(job_id)
         if record is None:
             return error("not_ready")
@@ -776,6 +1204,7 @@ class Spool:
             job.collector = collector
             if job.state != "printed":
                 self._finalize(job, {"printer": record["printer"], "sheet": record["sheet"]})
+            self._save_rework_state()
         elif job.collector != collector:
             return error("picked_up")
         return {
@@ -1028,6 +1457,21 @@ class Spool:
                 device.raster_black = None
         return reachable
 
+    def _rework_job_blocked(self, job):
+        """True when a rework-chain job must never be sent to a printer now.
+
+        Rework originals are locked for the whole chain. A replacement is
+        reserved at rework_begin but stays unprintable until its rework
+        record is released (old paper scanned back, or the original proven
+        never to have printed).
+        """
+        if job.rework_role == "original":
+            return True
+        if job.rework_role == "replacement":
+            record = self.reworks.get(job.rework_link) if job.rework_link else None
+            return record is None or not record.get("released")
+        return False
+
     def _mark_online(self, device):
         device.generation += 1
         device.online = True
@@ -1045,7 +1489,11 @@ class Spool:
                     for job_id in kit.members:
                         self.jobs[job_id].last_attempt_gen = -1
         for job in self.jobs.values():
-            if job.state == "printed" or job.job in self.physical:
+            if job.state == "printed" or job.state == "canceled" \
+                    or job.job in self.physical or self._rework_job_blocked(job):
+                # Rework originals are locked forever and unreleased
+                # corrections stay queued; released corrections are ordinary
+                # pending jobs and are reoffered to their fixed printer.
                 continue
             if job.target == device.name:
                 job.in_flight = False
@@ -1081,6 +1529,10 @@ class Spool:
                 self.active -= 1
         if job.kit is not None:
             self._maybe_complete_kit(self.kits[job.kit])
+        # A verified receipt (device ack or paper-watcher convergence) is a
+        # durable physical claim in rework mode: a later SIGKILL/restart must
+        # not reoffer the job and risk a second sheet.
+        self._save_rework_state()
 
     def _maybe_complete_kit(self, kit):
         if kit.state == "printed":
@@ -1256,6 +1708,10 @@ class Spool:
             device.offered.discard(job.job)
             if job.state == "printed" or job.job in self.physical:
                 continue
+            if job.state == "canceled" or self._rework_job_blocked(job):
+                # Locked rework originals and unreleased corrections are never
+                # sent to a printer, even if a stale queue entry reaches a worker.
+                continue
             if job.target != device.name or not device.online:
                 # Ownership moved, or the device went away before we could
                 # print. Recovery or a later switch reoffers the job.
@@ -1360,6 +1816,9 @@ class Spool:
                         for name in self.order]
             supervisor = asyncio.create_task(self._supervise())
             all_tasks = [*workers, *watchers, supervisor]
+            if self.rework_store is not None:
+                rework_loop = asyncio.create_task(self._rework_loop())
+                all_tasks.append(rework_loop)
             try:
                 await serve(socket_path, self.request)
             finally:
@@ -1406,7 +1865,8 @@ def load_devices(path, initial_socket):
 
 async def main(args):
     devices = args.devices if isinstance(args.devices, list) else None
-    spool = Spool(args.device, args.ack_timeout, devices, args.paper_state)
+    spool = Spool(args.device, args.ack_timeout, devices, args.paper_state,
+                  args.rework_state)
     await spool.run(args.socket)
 
 
@@ -1420,11 +1880,18 @@ if __name__ == "__main__":
         "--paper-state", default=None,
         help="directory for durable shift-handover batch state (enables paper_close/page/ack/reclaim)",
     )
+    parser.add_argument(
+        "--rework-state", default=None,
+        help="directory for durable rework state (enables rework_begin/status/return "
+             "and cross-restart retention of ordinary text jobs and rework records)",
+    )
     args = parser.parse_args()
     if not math.isfinite(args.ack_timeout) or args.ack_timeout <= 0:
         parser.error("--ack-timeout must be finite and positive")
     if args.paper_state is not None and not args.devices:
         parser.error("--paper-state requires --devices (the two-machine spool)")
+    if args.rework_state is not None and not args.devices:
+        parser.error("--rework-state requires --devices (the two-machine spool)")
     if args.devices:
         try:
             args.devices = load_devices(args.devices, args.device)

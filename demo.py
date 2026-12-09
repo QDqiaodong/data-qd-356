@@ -91,7 +91,8 @@ def read_paper(path):
 class DualBench:
     """Two printer fixtures and one dual-device spool, with process control."""
 
-    def __init__(self, tmp, ack_timeout="0.6", paper_state=None, raster=None):
+    def __init__(self, tmp, ack_timeout="0.6", paper_state=None, raster=None,
+                 rework_state=None):
         self.tmp = Path(tmp)
         self.spool_path = self.tmp / "spool.sock"
         self.specs = {
@@ -107,6 +108,14 @@ class DualBench:
             self.paper_state = None
         else:
             self.paper_state = Path(paper_state)
+        # None keeps rework disabled. True uses <tmp>/rework-state; a path
+        # names the durable rework directory (reused across spool restarts).
+        if rework_state is True:
+            self.rework_state = self.tmp / "rework-state"
+        elif rework_state is None:
+            self.rework_state = None
+        else:
+            self.rework_state = Path(rework_state)
         # Optional per-printer raster head limits:
         # {"west": (width_dots, black_dots), "east": (...)}; omitted
         # printers stay text-only.
@@ -177,6 +186,9 @@ class DualBench:
         if self.paper_state is not None:
             self.paper_state.mkdir(parents=True, exist_ok=True)
             command += ["--paper-state", str(self.paper_state)]
+        if self.rework_state is not None:
+            self.rework_state.mkdir(parents=True, exist_ok=True)
+            command += ["--rework-state", str(self.rework_state)]
         self.daemon = await asyncio.create_subprocess_exec(
             *command, cwd=ROOT,
             stdout=self._spool_log_handle, stderr=subprocess.STDOUT,
@@ -211,11 +223,12 @@ class DualBench:
 
 @asynccontextmanager
 async def dual_bench(ack_timeout="0.6", start=("west",), keep=False,
-                     paper_state=None, raster=None):
+                     paper_state=None, raster=None, rework_state=None):
     import shutil
     from tempfile import mkdtemp
     tmp = mkdtemp(prefix="dual-labels-")
-    bench = DualBench(tmp, ack_timeout, paper_state=paper_state, raster=raster)
+    bench = DualBench(tmp, ack_timeout, paper_state=paper_state, raster=raster,
+                      rework_state=rework_state)
     try:
         for name in start:
             await bench.start_printer(name)
