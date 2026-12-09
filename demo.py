@@ -91,7 +91,7 @@ def read_paper(path):
 class DualBench:
     """Two printer fixtures and one dual-device spool, with process control."""
 
-    def __init__(self, tmp, ack_timeout="0.6", paper_state=None):
+    def __init__(self, tmp, ack_timeout="0.6", paper_state=None, raster=None):
         self.tmp = Path(tmp)
         self.spool_path = self.tmp / "spool.sock"
         self.specs = {
@@ -107,6 +107,10 @@ class DualBench:
             self.paper_state = None
         else:
             self.paper_state = Path(paper_state)
+        # Optional per-printer raster head limits:
+        # {"west": (width_dots, black_dots), "east": (...)}; omitted
+        # printers stay text-only.
+        self.raster = dict(raster or {})
         self.children = {}
         self.daemon = None
         self._spool_log_handles = []
@@ -141,10 +145,16 @@ class DualBench:
         handle = open(log, "wb")
         self._logs = getattr(self, "_logs", {})
         self._logs[name] = handle
-        self.children[name] = await asyncio.create_subprocess_exec(
+        command = [
             sys.executable, "-B", ROOT / "printer_fixture.py",
             "--socket", socket_path, "--name", name, "--paper", paper_path,
-            cwd=ROOT, stdout=handle, stderr=subprocess.STDOUT,
+        ]
+        if name in self.raster:
+            width, black = self.raster[name]
+            command += ["--raster-width", str(width),
+                        "--raster-black", str(black)]
+        self.children[name] = await asyncio.create_subprocess_exec(
+            *command, cwd=ROOT, stdout=handle, stderr=subprocess.STDOUT,
         )
         await self._wait_ready(socket_path, self.children[name], log)
 
@@ -200,11 +210,12 @@ class DualBench:
 
 
 @asynccontextmanager
-async def dual_bench(ack_timeout="0.6", start=("west",), keep=False, paper_state=None):
+async def dual_bench(ack_timeout="0.6", start=("west",), keep=False,
+                     paper_state=None, raster=None):
     import shutil
     from tempfile import mkdtemp
     tmp = mkdtemp(prefix="dual-labels-")
-    bench = DualBench(tmp, ack_timeout, paper_state=paper_state)
+    bench = DualBench(tmp, ack_timeout, paper_state=paper_state, raster=raster)
     try:
         for name in start:
             await bench.start_printer(name)

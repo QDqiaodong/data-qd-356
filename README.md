@@ -10,7 +10,10 @@ python3 -B demo.py
 python3 -B acceptance.py
 python3 -B acceptance_kit.py
 python3 -B acceptance_handover.py
+python3 -B acceptance_raster.py
 ```
+
+`acceptance_raster.py` runs the chunked LR1 raster walkthrough: a held last slice while ordinary text jobs print, the black-last-row image that only fits east after a clockwise turn, bad-CRC/row-crossing/Base64 rejection, the held east gate with a small bad image, switch immutability, the unique rotated-digest raster sheet in both paper books, old status/pickup confirmation and the measured 32 KiB last-chunk-to-print device-traffic bound (a ~512 KiB image measures a few hundred bytes). `tests/test_raster.py` covers the codec vectors, validation codes, capacity/conflict ordering, routing preference and the metered traffic window.
 
 `acceptance_handover.py` runs the full shift-handover walkthrough (256-sheet batch, held gate, audit-side pages and digest, wrong/correct confirmation, SIGKILL/restart, `hold_after` response loss, prefix reclaim retry, suffix-journal fixture restart, 48 KiB local-size accounting and the old pickup entrance for a dropped-ack sheet).
 
@@ -38,6 +41,9 @@ Start a printer with `python3 -B printer_fixture.py --socket /path/device.sock -
 | `{"op":"kit_submit","kit":"K","parts":[{"job":"a","label":"…"},…]}` | Two-device mode only. Admits an ordered kit of 2–8 distinct `{job,label}` members as one all-or-nothing unit. See Kit labels below. |
 | `{"op":"kit_status","kit":"K"}` | Two-device mode only. Returns `{ok,kit,state,receipt,spoiled}`; an unknown kit returns `unknown_kit`. |
 | `{"op":"kit_pickup","kit":"K","printer":"west","first":1,"count":3,"collector":"crew-1"}` | Two-device mode only. Hands the whole contiguous kit to one collector against the complete receipt. See Kit pickup below. |
+| `{"op":"raster_begin"}` | Two-device mode only. Opens the single global raster upload bound to this connection. Success is exactly `{"ok":true}`; a second concurrent upload returns `queue_full`. See Raster labels below. |
+| `{"op":"raster_chunk","data":"<strict Base64>"}` | Appends one decoded slice of 1–2048 LR1 bytes. A well-formed accepted slice returns exactly `{"ok":true}`; bad Base64/size is `bad_raster` and releases the upload. Wrong shape or ordering is `bad_request`. |
+| `{"op":"raster_end","job":"R-1"}` | Validates the complete LR1, then checks identity, capacity and device qualification in that order. Success returns the same `submit` body (`{ok,job,state:"queued",receipt:null}`); failures are `bad_raster`, `job_conflict`, `queue_full` or `no_raster_printer`. |
 
 ### Switching and single-sheet guarantee
 
@@ -62,6 +68,37 @@ A face label, box label and stub must stay together as one tearable set, so `kit
 ### Rush routing
 
 In two-device mode an ordinary `submit` may carry `"priority":"rush"`. While an unfinished kit occupies one printer, if the other printer is reachable and has no earlier pending job, the rush physically prints on the other printer instead of waiting behind the kit's gate. When the kit does not occupy a printer, or the other printer already holds an earlier pending job, the rush follows the ordinary dispatch rules. Ordinary status, pickup, queue ordering and the single-device entrance are unchanged, and the rush priority is rejected in single-device mode.
+
+## Raster labels (chunked LR1)
+
+The scan station sends black/white barcode face labels as LR1 bitmaps over the existing long-lived dispatch connection using three newline-JSON operations (each still one frame; a 2048-byte slice is ~2.8 KiB of Base64 JSON, inside the 4096-byte frame limit):
+
+1. `raster_begin` with exactly `{"op":"raster_begin"}` opens the upload. It is bound to the initiating connection: chunks and `raster_end` are only accepted on that connection, and closing the connection discards the upload.
+2. `raster_chunk` carries exactly `{"op":"raster_chunk","data":"…"}`; `data` is canonical standard Base64 (alphabet, padding and re-encoding are all checked) and decodes to 1–2048 bytes. Slices are concatenated in order.
+3. `raster_end` carries exactly `{"op":"raster_end","job":"<identifier>"}`.
+
+There is at most one in-flight upload globally and at most one accepted-but-not-yet-physical raster job globally; exceeding either returns `queue_full` (the upload slot is checked at `raster_begin`, the raster-sheet slot at `raster_end`). Before a successful `raster_end` no job identity, queue item or physical sheet exists, and while an upload is paused on one connection other connections can still submit ordinary text jobs that actually print. Every terminal `raster_end` releases the upload slot; a `bad_raster` reply releases it immediately and the workbench connection stays open for every other operation.
+
+The concatenated LR1 bytes are: ASCII `LR1`, a little-endian `u16` width (1–2048) and `u16` height (1–4096), top-to-bottom rows of run bytes, and a little-endian `u32` CRC32 over all preceding bytes with no trailing data. A run byte's high bit is the colour (1 black) and its low seven bits are `length-1` (run length 1–128). Each row fills exactly the width and no run crosses a row end. Base64, header, row/run or CRC damage — including data discovered in an early chunk — returns `bad_raster` at discovery or at the latest from `raster_end`.
+
+`raster_end` validates in this fixed order: the whole image; the existing job identity; capacity; device qualification. A job id shares the ordinary identity space with text jobs and kit members. Re-submitting the same job name with the same dimensions and pixels is an idempotent retry that returns the job's current state and consumes no new quota or slot; the same name with different pixels, or a name occupied by a text job/kit member, returns `job_conflict`. The preserved limits (32 active jobs, 512 retained identities), `status`, `pickup`, the paper books and the kit/handover entrances all apply unchanged to raster jobs.
+
+### Printer head limits and orientation
+
+A fixture is text-only by default. It accepts raster work only when started with the paired flags `--raster-width N --raster-black B`, where `1 <= N <= 4096` is the paper-width dot limit and `0 <= B <= N` is the maximum number of black dots on one print line; omitting exactly one flag or passing out-of-range values makes the fixture exit with a usage error. The fixture advertises both limits in its `health` reply and the spool learns them through the existing supervisor/switch probes.
+
+The whole image may print in its original orientation or rotated 90° clockwise:
+
+* original: printed line width is the LR1 width and each line's black count is the source row's black count;
+* clockwise: printed width is the LR1 height (so heights up to 4096 fit a 4096-dot head) and each printed line is one source column, with its black count equal to that column's black-pixel count.
+
+The spool chooses among online machines advertising raster limits for which at least one orientation satisfies both limits: the current `switch`-selected machine is preferred, and within a machine the original orientation is preferred over rotation; remaining machines follow registration order. No qualifying machine returns `no_raster_printer`. The chosen printer and orientation are stored on the job at admission and a later `switch` never moves or re-orients it (raster jobs are excluded from switch migration and cancellation). The fixture independently re-parses the complete staged LR1 and re-checks the limits of the actual oriented matrix before writing; it never crops and never emits an over-black line.
+
+The paper journal keeps the same four fields `printer, sheet, job, label`. For a raster sheet `label` is `LR1:<actual printed width>x<actual printed height>:<lowercase SHA-256>`; the digest input is the oriented width and height as little-endian `u16` values followed by the row-packed pixels with the left pixel in the high bit and zero padding at each row end (so a clockwise sheet's label is the digest of the independently rotated byte matrix). The fixture computes this record itself after its own validation.
+
+### Traffic budget and streaming
+
+The spool pipelines each decoded upload slice to every raster-capable online fixture as the slices arrive (small `raster_open`/`raster_data` JSON frames on the existing control sockets), instead of forwarding the whole image after `raster_end`; the admitted worker then commits the staged session with one small `raster_print` control carrying job, token, session id and orientation (the same before/after gate, cancel-token, duplicate-token, `fault`/`release`/`observe` and paper-watcher convergence machinery as text jobs). Consequently, from the moment the station starts sending the final slice until the raster first appears on paper, the spool's total application data to both device control sockets stays far below 32 KiB even for images hundreds of KiB or larger (the acceptance meter measures a few hundred bytes for a 512 KiB image under the stated load). A fixture restart loses its staged session; the spool re-streams the retained image once under a fresh session and retries the attempt token.
 
 ## Shift handover (paper batches, `--paper-state DIR`)
 

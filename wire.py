@@ -61,6 +61,41 @@ async def close(writer):
         pass
 
 
+class Session:
+    """One accepted dispatch/device connection.
+
+    Callbacks receive the session as their second argument so a protocol
+    feature can bind state to the initiating connection and learn when the
+    peer disconnects. Close listeners run exactly once from the serving
+    session's finally block.
+    """
+
+    __slots__ = ("reader", "writer", "upload", "_close_listeners", "_close_fired")
+
+    def __init__(self, reader, writer):
+        self.reader = reader
+        self.writer = writer
+        # Protocol-specific per-connection state (the raster upload bound to
+        # this workbench connection).
+        self.upload = None
+        self._close_listeners = []
+        self._close_fired = False
+
+    def on_close(self, listener):
+        self._close_listeners.append(listener)
+
+    def fire_close(self):
+        if self._close_fired:
+            return
+        self._close_fired = True
+        for listener in list(self._close_listeners):
+            try:
+                listener()
+            except Exception:
+                # A cleanup listener must never break connection teardown.
+                pass
+
+
 async def exchange(path, message):
     reader, writer = await asyncio.open_unix_connection(path, limit=FRAME_LIMIT)
     try:
@@ -72,6 +107,7 @@ async def exchange(path, message):
 
 async def serve(path, callback):
     async def session(reader, writer):
+        ctx = Session(reader, writer)
         try:
             while True:
                 try:
@@ -81,13 +117,14 @@ async def serve(path, callback):
                     break
                 if message is None:
                     break
-                reply = await callback(message)
+                reply = await callback(message, ctx)
                 if reply is None:
                     break
                 await send(writer, reply)
         except ConnectionError:
             pass
         finally:
+            ctx.fire_close()
             await close(writer)
 
     if os.path.lexists(path):

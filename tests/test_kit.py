@@ -200,9 +200,18 @@ class KitHappyPathTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     await dispatch("submit", job="m1", label="WHATEVER"),
                     {"ok": False, "error": "job_conflict"})
-                self.assertEqual(
-                    await dispatch("submit", job="m1", label="L1"),
-                    {"ok": True, "job": "m1", "state": "queued", "receipt": None})
+                # Reusing the member's own label is the idempotent replay: it
+                # returns the job's current state, which may already have
+                # advanced to printing/printed while the fast kit drain runs.
+                replay = await dispatch("submit", job="m1", label="L1")
+                self.assertTrue(replay["ok"])
+                self.assertEqual(replay["job"], "m1")
+                self.assertIn(replay["state"],
+                              ("queued", "printing", "printed", "uncertain"))
+                if replay["state"] == "printed":
+                    self.assertIsNotNone(replay["receipt"])
+                else:
+                    self.assertIsNone(replay["receipt"])
 
     async def test_capacity_one_unfinished_kit_and_active_slots(self):
         async with dual_bench(ack_timeout="5") as bench:

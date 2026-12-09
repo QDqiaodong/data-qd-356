@@ -8,9 +8,11 @@ job ejects at most one sheet across both machines.
 
 import argparse
 import asyncio
+import base64
 import json
 import math
 import os
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -23,6 +25,14 @@ from paper_handover import (
     read_journal,
     rewrite_journal_prefix_removed,
 )
+from raster import (
+    CHUNK_MAX,
+    RasterError,
+    column_black_counts,
+    decode_chunk,
+    parse_lr1,
+    row_black_counts,
+)
 from wire import ProtocolError, exchange, identifier, label, serve
 
 
@@ -31,10 +41,45 @@ MAX_JOBS = 512
 MAX_KIT_PARTS = 8
 MIN_KIT_PARTS = 2
 WATCH_INTERVAL = 0.02
+# A raster print may parse/rotate a multi-megapixel image inside the fixture;
+# the ordinary ack timeout is tuned for tiny text labels and held gates.
+RASTER_COMMAND_TIMEOUT = 15.0
 
 
 def error(code):
     return {"ok": False, "error": code}
+
+
+@dataclass
+class RasterAssignment:
+    """Fixed device/orientation choice for one accepted raster job.
+
+    A successful ``raster_end`` binds the job to exactly one printer and one
+    orientation; later ``switch`` calls never move it. ``sid`` is the device
+    staging session that already holds the streamed LR1 bytes; ``raw`` keeps
+    the validated image only so a restarted fixture can be re-streamed, and
+    is dropped once the sheet is physically accounted.
+    """
+
+    sid: str
+    orientation: str
+    width: int
+    height: int
+    source_digest: str
+    raw: bytes | None = None
+
+
+@dataclass
+class Upload:
+    """One in-flight station raster upload, bound to its connection."""
+
+    sid: str
+    session: object
+    raw: bytearray = field(default_factory=bytearray)
+    chunks: int = 0
+    # printer name -> {"opened": bool, "dead": bool} relay state.
+    relays: dict = field(default_factory=dict)
+    cleanup_scheduled: bool = False
 
 
 @dataclass
@@ -50,6 +95,8 @@ class Job:
     accounted: bool = False
     kit: str | None = None
     priority: str | None = None
+    # Set only for LR1 raster jobs; fixes the selected printer/orientation.
+    raster: RasterAssignment | None = None
     # Printer generation whose process last received a command for this job.
     # A command that may still eject paper is never retried inside the same
     # process; only a restarted (higher-generation) process is offered it again.
@@ -109,6 +156,10 @@ class Device:
     # Kit id currently being drained inline by this device's worker. Only one
     # queued anchor may drive a kit at a time; stale duplicate entries no-op.
     draining_kit: str | None = None
+    # Raster head limits advertised by the fixture health reply. None means
+    # the fixture is text-only (started without --raster-width/--raster-black).
+    raster_width: int | None = None
+    raster_black: int | None = None
 
 
 class Spool:
@@ -144,13 +195,18 @@ class Spool:
         self.physical = {}
         self._single_queue = asyncio.Queue()
         self._shutdown = asyncio.Event()
+        # The single global in-flight raster upload. It is owned by exactly
+        # one dispatch connection and is discarded on that connection close.
+        self.active_upload: Upload | None = None
 
     # ------------------------------------------------------------------ requests
 
-    async def request(self, message):
+    async def request(self, message, session=None):
         if not isinstance(message, dict):
             return error("bad_request")
         operation = message.get("op")
+        if operation in ("raster_begin", "raster_chunk", "raster_end"):
+            return await self._raster_request(message, operation, session)
         if operation == "health" and set(message) == {"op"}:
             return {"ok": True, "active": self.active}
         if operation == "printers" and self.dual and set(message) == {"op"}:
@@ -201,6 +257,292 @@ class Spool:
         self.active += 1
         self._enqueue(job)
         return job.response()
+
+    # ------------------------------------------------------------------ raster
+
+    async def _raster_request(self, message, operation, session):
+        # The chunked raster protocol is part of the two-machine bench only.
+        if not self.dual:
+            return error("bad_request")
+        if operation == "raster_begin":
+            return await self._raster_begin(message, session)
+        if operation == "raster_chunk":
+            return await self._raster_chunk(message, session)
+        return await self._raster_end(message, session)
+
+    def _upload_for(self, session):
+        """The live upload bound to this exact connection, if any."""
+        if session is None:
+            return None
+        upload = getattr(session, "upload", None)
+        if upload is not None and upload is self.active_upload:
+            return upload
+        return None
+
+    async def _raster_begin(self, message, session):
+        if set(message) != {"op"}:
+            return error("bad_request")
+        # Global limit: at most one upload in flight across all connections.
+        if self.active_upload is not None:
+            return error("queue_full")
+        upload = Upload(sid=uuid.uuid4().hex, session=session)
+        self.active_upload = upload
+        if session is not None:
+            session.upload = upload
+            # Disconnecting the initiating connection discards the upload.
+            session.on_close(lambda: self._on_upload_connection_closed(upload))
+        # Learn the fixtures' raster caps before streaming so chunks have
+        # targets and the end-of-upload selection sees fresh reachability.
+        await self._refresh_devices()
+        return {"ok": True}
+
+    async def _raster_chunk(self, message, session):
+        if set(message) != {"op", "data"} or not isinstance(message.get("data"), str):
+            return error("bad_request")
+        upload = self._upload_for(session)
+        if upload is None:
+            # chunk before begin, or after the upload was released/failed.
+            return error("bad_request")
+        try:
+            chunk = decode_chunk(message["data"])
+        except RasterError:
+            # Base64 damage is raster corruption discovered right away.
+            await self._discard_upload(upload, abort_devices=True)
+            return error("bad_raster")
+        upload.raw.extend(chunk)
+        upload.chunks += 1
+        # Pipeline each decoded slice to every raster-capable device while the
+        # station is still uploading. The final slice is the only bulk the
+        # last-chunk-to-print window has to carry over the control sockets.
+        await self._relay_chunk(upload, chunk, upload.chunks)
+        return {"ok": True}
+
+    async def _raster_end(self, message, session):
+        if set(message) != {"op", "job"} or not identifier(message.get("job")):
+            return error("bad_request")
+        upload = self._upload_for(session)
+        if upload is None:
+            return error("bad_request")
+        job_id = message["job"]
+
+        # 1) Validate the complete image first: Base64 is already strict, but
+        #    header, rows, run bounds, CRC and the absence of trailer data are
+        #    only decidable once every slice is concatenated.
+        try:
+            raster = await asyncio.to_thread(parse_lr1, bytes(upload.raw))
+        except RasterError:
+            await self._discard_upload(upload, abort_devices=True)
+            return error("bad_raster")
+        fingerprint = (raster.width, raster.height, raster.digest)
+
+        # 2) The job identity shares the ordinary job/kit-member namespace.
+        existing = self.jobs.get(job_id)
+        if existing is not None:
+            info = existing.raster
+            if info is not None and (info.width, info.height,
+                                     info.source_digest) == fingerprint:
+                # Same name, same size and same pixels: an exact retry returns
+                # the original state and consumes no new slot or quota.
+                await self._discard_upload(upload, abort_devices=True)
+                return existing.response()
+            # Same identity as a text job, a kit member or a different image.
+            # The finished upload is rejected and its global slot is released.
+            await self._discard_upload(upload, abort_devices=True)
+            return error("job_conflict")
+
+        # 3) Capacity: one accepted-but-not-physical raster sheet globally,
+        #    on top of the preserved 32 active / 512 identity limits.
+        if any(job.raster is not None and job.job not in self.physical
+               for job in self.jobs.values()):
+            await self._discard_upload(upload, abort_devices=True)
+            return error("queue_full")
+        if self.active >= MAX_ACTIVE or len(self.jobs) >= MAX_JOBS:
+            await self._discard_upload(upload, abort_devices=True)
+            return error("queue_full")
+
+        # 4) Device and orientation qualification against live head limits.
+        await self._refresh_devices()
+        choice = self._select_raster_device(raster)
+        if choice is None:
+            await self._discard_upload(upload, abort_devices=True)
+            return error("no_raster_printer")
+        printer_name, orientation = choice
+        info = RasterAssignment(
+            sid=upload.sid,
+            orientation=orientation,
+            width=raster.width,
+            height=raster.height,
+            source_digest=raster.digest,
+            raw=bytes(raster.raw),
+        )
+        # The job's stored label is the source-image LR1 identity; the fixture
+        # independently writes the orientation-specific label on the paper.
+        source_label = f"LR1:{raster.width}x{raster.height}:{raster.digest}"
+        job = Job(job_id, source_label, target=printer_name, raster=info)
+        self.jobs[job_id] = job
+        self.active += 1
+        self._enqueue(job)
+        # Snapshot the submit-shaped success reply before any await: the worker
+        # may transition the job to "printing" while session cleanup runs,
+        # but raster_end must return the same admission response as submit.
+        reply = job.response()
+
+        # The upload slot is released at acceptance. Keep the staged stream on
+        # the chosen device (the worker commits it by sid); tear down the
+        # redundant streams on every other device.
+        await self._discard_upload(upload, abort_devices=True,
+                                   keep_device=printer_name)
+        return reply
+
+    async def _discard_upload(self, upload, abort_devices, keep_device=None):
+        if self.active_upload is upload:
+            self.active_upload = None
+        if upload.session is not None:
+            upload.session.upload = None
+        if abort_devices and not upload.cleanup_scheduled:
+            upload.cleanup_scheduled = True
+            await self._abort_device_sessions(upload, keep_device)
+
+    async def _abort_device_sessions(self, upload, keep_device=None):
+        for name, state in list(upload.relays.items()):
+            if name == keep_device or not state.get("opened"):
+                continue
+            device = self.devices.get(name)
+            if device is None:
+                continue
+            try:
+                await asyncio.wait_for(
+                    exchange(device.socket,
+                             {"op": "raster_abort", "sid": upload.sid}),
+                    self.timeout,
+                )
+            except (OSError, TimeoutError, ProtocolError):
+                pass
+
+    def _on_upload_connection_closed(self, upload):
+        # Synchronous close listener: release the global upload slot and
+        # schedule best-effort cleanup of the staged device streams.
+        if self.active_upload is upload:
+            self.active_upload = None
+        if upload.session is not None:
+            upload.session.upload = None
+        if not upload.cleanup_scheduled:
+            upload.cleanup_scheduled = True
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            loop.create_task(self._abort_device_sessions(upload))
+
+    async def _refresh_devices(self):
+        for device in self.devices.values():
+            reachable = await self._probe(device)
+            if reachable and not device.online:
+                self._mark_online(device)
+            elif not reachable and device.online:
+                device.online = False
+
+    async def _relay_chunk(self, upload, chunk, seq):
+        payload = base64.b64encode(chunk).decode("ascii")
+        for name in self.order:
+            device = self.devices[name]
+            if device.raster_width is None:
+                # Text-only fixture: no raster staging session.
+                continue
+            state = upload.relays.get(name)
+            if state is None:
+                state = {"opened": False, "dead": False}
+                upload.relays[name] = state
+            if state["dead"]:
+                continue
+            try:
+                if not state["opened"]:
+                    reply = await asyncio.wait_for(
+                        exchange(device.socket,
+                                 {"op": "raster_open", "sid": upload.sid}),
+                        self.timeout,
+                    )
+                    if not (isinstance(reply, dict) and reply.get("ok") is True):
+                        state["dead"] = True
+                        continue
+                    state["opened"] = True
+                reply = await asyncio.wait_for(
+                    exchange(device.socket, {
+                        "op": "raster_data", "sid": upload.sid,
+                        "seq": seq, "data": payload,
+                    }),
+                    self.timeout,
+                )
+                if not (isinstance(reply, dict) and reply.get("ok") is True):
+                    state["dead"] = True
+            except (OSError, TimeoutError, ProtocolError):
+                state["dead"] = True
+
+    async def _stream_raster(self, device, sid, raw):
+        """Re-stream a complete LR1 image to one device (recovery path)."""
+        try:
+            reply = await asyncio.wait_for(
+                exchange(device.socket, {"op": "raster_open", "sid": sid}),
+                self.timeout)
+            if not (isinstance(reply, dict) and reply.get("ok") is True):
+                return False
+            seq = 0
+            for offset in range(0, len(raw), CHUNK_MAX):
+                seq += 1
+                piece = raw[offset:offset + CHUNK_MAX]
+                reply = await asyncio.wait_for(
+                    exchange(device.socket, {
+                        "op": "raster_data", "sid": sid, "seq": seq,
+                        "data": base64.b64encode(piece).decode("ascii"),
+                    }),
+                    self.timeout,
+                )
+                if not (isinstance(reply, dict) and reply.get("ok") is True):
+                    return False
+            return True
+        except (OSError, TimeoutError, ProtocolError):
+            return False
+
+    def _orientation_fits(self, device, raster, orientation, column_black=None):
+        if orientation == "none":
+            return (raster.width <= device.raster_width
+                    and max(raster.row_black) <= device.raster_black)
+        # Clockwise 90 degrees: output line width is the source height and
+        # each printed line is one source column's black count.
+        if raster.height > device.raster_width:
+            return False
+        if column_black is None:
+            column_black = column_black_counts(
+                raster.packed_rows, raster.width, raster.height)
+        return max(column_black) <= device.raster_black
+
+    def _select_raster_device(self, raster):
+        """Pick the qualifying device/orientation per the brief's priority.
+
+        The current ``switch``-selected machine is tried first; within a
+        machine the original orientation is preferred over clockwise rotation.
+        Remaining machines follow registration order. Returns
+        ``(printer_name, orientation)`` or ``None``.
+        """
+        current = self.devices.get(self.device) if self.device else None
+        ordered = []
+        if current is not None:
+            ordered.append(current)
+        ordered.extend(device for name, device in self.devices.items()
+                       if current is None or name != current.name)
+        column_black = None
+        for device in ordered:
+            if not device.online or device.raster_width is None \
+                    or device.raster_black is None:
+                continue
+            if self._orientation_fits(device, raster, "none"):
+                return device.name, "none"
+            if column_black is None:
+                column_black = column_black_counts(
+                    raster.packed_rows, raster.width, raster.height)
+            if self._orientation_fits(device, raster, "cw", column_black):
+                return device.name, "cw"
+        return None
 
     # ------------------------------------------------------------------ kits
 
@@ -335,7 +677,10 @@ class Spool:
         if kit is not None and kit.printer == old_device.name:
             await self._migrate_kit(kit, old_device, target)
         for job in list(self.jobs.values()):
-            if job.kit is not None or job.state == "printed" or job.job in self.physical:
+            if job.kit is not None or job.raster is not None \
+                    or job.state == "printed" or job.job in self.physical:
+                # A raster job's device and orientation were fixed at
+                # raster_end and a later switch never moves it.
                 continue
             if job.target != old_device.name:
                 continue
@@ -666,10 +1011,22 @@ class Spool:
                                            self.timeout)
         except (OSError, TimeoutError, ProtocolError):
             return False
-        return (
+        reachable = (
             isinstance(reply, dict) and reply.get("ok") is True
             and (not self.dual or reply.get("printer") == device.name)
         )
+        if reachable:
+            width = reply.get("raster_width")
+            black = reply.get("raster_black")
+            if type(width) is int and type(black) is int \
+                    and 1 <= width <= 4096 and 0 <= black <= width:
+                device.raster_width = width
+                device.raster_black = black
+            else:
+                # Text-only fixture (or a process restarted without flags).
+                device.raster_width = None
+                device.raster_black = None
+        return reachable
 
     def _mark_online(self, device):
         device.generation += 1
@@ -700,6 +1057,10 @@ class Spool:
         job.state = "printed"
         job.receipt = dict(receipt)
         job.in_flight = False
+        if job.raster is not None:
+            # The image has a physical sheet now; the retained bytes are only
+            # needed for a restart re-stream of a still-pending attempt.
+            job.raster.raw = None
         if job.job not in self.physical:
             # A successful device reply is emitted only after the fixture has
             # fsynced the journal record, so the receipt is itself a physical
@@ -803,6 +1164,61 @@ class Spool:
             # a process restart or a later switch reoffers with a new token.
             job.state = "uncertain"
 
+    async def _raster_exchange(self, device, job_id, token, sid, orientation):
+        return await asyncio.wait_for(
+            exchange(device.socket, {
+                "op": "raster_print", "job": job_id, "token": token,
+                "sid": sid, "orientation": orientation,
+            }),
+            RASTER_COMMAND_TIMEOUT,
+        )
+
+    async def _raster_attempt(self, device, job):
+        """Commit a staged LR1 raster to its fixed device/orientation.
+
+        The bulk was streamed to the fixture while the station uploaded, so
+        the commit is a small control message. If the staging session is
+        missing (the fixture process restarted), re-stream the retained image
+        once under a fresh session and retry the same attempt token.
+        """
+        info = job.raster
+        job.attempts += 1
+        token = f"a{job.attempts}"
+        job.in_flight = True
+        job.last_attempt_gen = device.generation
+        if job.state == "queued":
+            job.state = "printing"
+        reply = None
+        try:
+            reply = await self._raster_exchange(
+                device, job.job, token, info.sid, info.orientation)
+            # A missing or incomplete staging session (fixture restart or a
+            # dropped relay slice) is healed by re-streaming the retained
+            # image once under a fresh session and retrying the same token.
+            if isinstance(reply, dict) and reply.get("error") in (
+                    "no_raster_session", "bad_raster") and info.raw is not None:
+                new_sid = uuid.uuid4().hex
+                if await self._stream_raster(device, new_sid, info.raw):
+                    info.sid = new_sid
+                    reply = await self._raster_exchange(
+                        device, job.job, token, new_sid, info.orientation)
+        except (OSError, TimeoutError, ProtocolError):
+            reply = None
+        job.in_flight = False
+        if job.state == "printed" or job.job in self.physical:
+            return
+        if (
+            reply and reply.get("ok") is True and reply.get("job") == job.job
+            and reply.get("printer") == device.name
+            and type(reply.get("sheet")) is int and reply["sheet"] > 0
+        ):
+            self._finalize(job, {"printer": reply["printer"], "sheet": reply["sheet"]})
+        else:
+            # Same convergence rule as text jobs: a held gate or lost ack is
+            # reconciled by the paper watcher; this attempt is never retried
+            # inside the same fixture generation.
+            job.state = "uncertain"
+
     async def _drain_kit(self, device, anchor):
         # Drive the whole ordered kit through this one worker before any
         # ordinary queued job, which is what makes its paper range contiguous.
@@ -846,18 +1262,15 @@ class Spool:
                 continue
             if job.kit is not None:
                 await self._drain_kit(device, job)
+            elif job.raster is not None:
+                await self._raster_attempt(device, job)
             else:
                 await self._print_attempt(device, job)
 
     async def _supervise(self):
         while not self._shutdown.is_set():
             await asyncio.sleep(WATCH_INTERVAL)
-            for device in self.devices.values():
-                reachable = await self._probe(device)
-                if reachable and not device.online:
-                    self._mark_online(device)
-                elif not reachable and device.online:
-                    device.online = False
+            await self._refresh_devices()
 
     # ------------------------------------------------------------------ paper
 

@@ -6,13 +6,29 @@ import json
 import os
 from pathlib import Path
 
+from raster import (
+    RasterError,
+    decode_chunk,
+    oriented_matrix,
+    parse_lr1,
+    raster_label,
+    row_black_counts,
+)
 from wire import encode, identifier, label, serve
 
 
 class Printer:
-    def __init__(self, name, paper):
+    def __init__(self, name, paper, raster_width=None, raster_black=None):
         self.name = name
         self.paper = paper
+        # Raster head limits. Both are None in the default text-only fixture;
+        # when configured they arrive as a paired --raster-width/--raster-black.
+        self.raster_width = raster_width
+        self.raster_black = raster_black
+        # Staged LR1 uploads keyed by the spool-generated session id. The
+        # spool streams chunks while the station uploads so the bulk never
+        # crosses the device socket inside the last-chunk-to-print window.
+        self.raster_sessions = {}
         self.paper.touch(exist_ok=True)
         self.sheet = 0
         with self.paper.open(encoding="utf-8") as records:
@@ -88,11 +104,127 @@ class Printer:
             return {"ok": True, "job": job, "printer": self.name,
                     "sheet": self.sheet, "token": token}
 
-    async def request(self, message):
+    async def print_raster(self, job, token, sid, orientation):
+        """Emit one staged LR1 raster sheet.
+
+        The complete LR1 was streamed into ``raster_sessions[sid]`` during
+        the upload. The fixture independently parses and validates it, applies
+        the selected orientation, re-checks both head limits against the
+        actual printed matrix (never cropping and never exceeding the single
+        line black budget), computes the journal label digest over the
+        oriented packed pixels and appends exactly one four-field record.
+        Gate/cancel/token semantics mirror :meth:`print_label`.
+        """
+        async with self.motor:
+            if token is not None:
+                self.latest_token[job] = token
+            if token is not None and self.terminal_tokens.get(job) == token:
+                self.phases[job] = "duplicate"
+                return {"ok": False, "error": "duplicate", "token": token}
+            self.phases[job] = "before_output"
+            phase, gate, drop = self.faults.get(job, (None, None, False))
+            if phase == "before":
+                await gate.wait()
+            if (token is not None and (job, token) in self.cancels) or (
+                    token is not None
+                    and self.terminal_tokens.get(job) == token):
+                if token is not None:
+                    self.terminal_tokens[job] = token
+                self.phases[job] = "canceled"
+                return {"ok": False, "error": "canceled", "token": token}
+
+            session = self.raster_sessions.get(sid)
+            if session is None:
+                # The staged stream is gone (typically a fixture restart);
+                # the spool restreams and retries with the same attempt token.
+                return {"ok": False, "error": "no_raster_session"}
+            if self.raster_width is None or self.raster_black is None:
+                return {"ok": False, "error": "raster_unsupported"}
+            try:
+                raster = parse_lr1(bytes(session))
+                out_width, out_height, out_rows = oriented_matrix(
+                    raster, orientation)
+                black_per_line = row_black_counts(out_rows, out_width)
+                if out_width > self.raster_width or \
+                        max(black_per_line) > self.raster_black:
+                    # Defense in depth: the spool already selected a fitting
+                    # orientation. Refuse rather than crop or over-drive.
+                    return {"ok": False, "error": "raster_limit_exceeded"}
+                label = raster_label(out_width, out_height, out_rows)
+            except RasterError:
+                return {"ok": False, "error": "bad_raster"}
+
+            self.sheet += 1
+            record = {"printer": self.name, "sheet": self.sheet,
+                      "job": job, "label": label}
+            with self.paper.open("ab") as output:
+                output.write(encode(record))
+                output.flush()
+                os.fsync(output.fileno())
+            if token is not None:
+                self.terminal_tokens[job] = token
+            self.raster_sessions.pop(sid, None)
+            self.phases[job] = "after_output"
+            if phase == "after":
+                await gate.wait()
+            self.phases[job] = "ack_lost" if drop else "ack_ready"
+            if drop:
+                return None
+            return {"ok": True, "job": job, "printer": self.name,
+                    "sheet": self.sheet, "token": token, "label": label}
+
+    async def raster_request(self, message, operation):
+        if operation == "raster_open" and set(message) == {"op", "sid"}:
+            sid = message["sid"]
+            if not identifier(sid):
+                return {"ok": False, "error": "bad_request"}
+            # A new open replaces any stale staging buffer for this id.
+            self.raster_sessions[sid] = bytearray()
+            return {"ok": True}
+        if operation == "raster_abort" and set(message) == {"op", "sid"}:
+            sid = message["sid"]
+            if not identifier(sid):
+                return {"ok": False, "error": "bad_request"}
+            self.raster_sessions.pop(sid, None)
+            return {"ok": True}
+        if operation == "raster_data" and \
+                set(message) == {"op", "sid", "seq", "data"}:
+            sid, seq, data = message["sid"], message["seq"], message["data"]
+            if not identifier(sid) or type(seq) is not int or seq < 1 \
+                    or not isinstance(data, str):
+                return {"ok": False, "error": "bad_request"}
+            try:
+                chunk = decode_chunk(data)
+            except RasterError:
+                return {"ok": False, "error": "bad_raster"}
+            session = self.raster_sessions.get(sid)
+            if session is None:
+                return {"ok": False, "error": "no_raster_session"}
+            session.extend(chunk)
+            return {"ok": True}
+        if operation == "raster_print" and \
+                set(message) == {"op", "job", "token", "sid", "orientation"}:
+            job, token, sid, orientation = (
+                message["job"], message["token"], message["sid"],
+                message["orientation"])
+            if not (identifier(job) and identifier(token) and identifier(sid)
+                    and orientation in ("none", "cw")):
+                return {"ok": False, "error": "bad_request"}
+            return await self.print_raster(job, token, sid, orientation)
+        return {"ok": False, "error": "bad_request"}
+
+    async def request(self, message, session=None):
         operation = message.get("op")
         job = message.get("job")
         if operation == "health" and set(message) == {"op"}:
-            return {"ok": True, "printer": self.name}
+            reply = {"ok": True, "printer": self.name}
+            if self.raster_width is not None and self.raster_black is not None:
+                reply["raster_width"] = self.raster_width
+                reply["raster_black"] = self.raster_black
+            return reply
+        if self.raster_width is not None and operation in (
+                "raster_open", "raster_data", "raster_abort", "raster_print"):
+            return await self.raster_request(message, operation)
         if identifier(job):
             if (operation == "print"
                     and set(message) in ({"op", "job", "label"},
@@ -134,8 +266,21 @@ if __name__ == "__main__":
     parser.add_argument("--socket", required=True)
     parser.add_argument("--paper", required=True, type=Path)
     parser.add_argument("--name", required=True)
+    parser.add_argument("--raster-width", type=int, default=None,
+                        help="maximum printable paper width in dots (1..4096)")
+    parser.add_argument("--raster-black", type=int, default=None,
+                        help="maximum black dots on one print line (0..width)")
     args = parser.parse_args()
     if not identifier(args.name):
         parser.error("--name must be a valid identifier")
-    printer = Printer(args.name, args.paper)
+    if (args.raster_width is None) != (args.raster_black is None):
+        parser.error("--raster-width and --raster-black must be configured "
+                     "together (or both omitted for text-only mode)")
+    if args.raster_width is not None:
+        if not 1 <= args.raster_width <= 4096:
+            parser.error("--raster-width must be within 1..4096")
+        if not 0 <= args.raster_black <= args.raster_width:
+            parser.error("--raster-black must be within 0..--raster-width")
+    printer = Printer(args.name, args.paper,
+                      args.raster_width, args.raster_black)
     asyncio.run(serve(args.socket, printer.request))
