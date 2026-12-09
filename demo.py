@@ -92,7 +92,7 @@ class DualBench:
     """Two printer fixtures and one dual-device spool, with process control."""
 
     def __init__(self, tmp, ack_timeout="0.6", paper_state=None, raster=None,
-                 rework_state=None):
+                 rework_state=None, table=False):
         self.tmp = Path(tmp)
         self.spool_path = self.tmp / "spool.sock"
         self.specs = {
@@ -120,6 +120,13 @@ class DualBench:
         # {"west": (width_dots, black_dots), "east": (...)}; omitted
         # printers stay text-only.
         self.raster = dict(raster or {})
+        # True enables the shared outfeed table: one table fixture process,
+        # each printer pointed at it with --table-socket.
+        self.table = table
+        if table:
+            self.table_socket = self.tmp / "table.sock"
+        else:
+            self.table_socket = None
         self.children = {}
         self.daemon = None
         self._spool_log_handles = []
@@ -162,10 +169,20 @@ class DualBench:
             width, black = self.raster[name]
             command += ["--raster-width", str(width),
                         "--raster-black", str(black)]
+        if self.table_socket is not None:
+            command += ["--table-socket", str(self.table_socket)]
         self.children[name] = await asyncio.create_subprocess_exec(
             *command, cwd=ROOT, stdout=handle, stderr=subprocess.STDOUT,
         )
         await self._wait_ready(socket_path, self.children[name], log)
+
+    async def start_table(self):
+        self.table_daemon = await asyncio.create_subprocess_exec(
+            sys.executable, "-B", ROOT / "table_fixture.py",
+            "--socket", str(self.table_socket),
+            cwd=ROOT,
+        )
+        await self._wait_ready(self.table_socket, self.table_daemon)
 
     async def stop_printer(self, name):
         child = self.children.pop(name)
@@ -189,6 +206,8 @@ class DualBench:
         if self.rework_state is not None:
             self.rework_state.mkdir(parents=True, exist_ok=True)
             command += ["--rework-state", str(self.rework_state)]
+        if self.table_socket is not None:
+            command += ["--table-socket", str(self.table_socket)]
         self.daemon = await asyncio.create_subprocess_exec(
             *command, cwd=ROOT,
             stdout=self._spool_log_handle, stderr=subprocess.STDOUT,
@@ -198,6 +217,8 @@ class DualBench:
     async def close(self):
         for child in list(self.children.values()):
             child.terminate()
+        if getattr(self, "table_daemon", None) is not None:
+            self.table_daemon.terminate()
         if self.daemon is not None:
             self.daemon.terminate()
         for child in list(self.children.values()):
@@ -212,6 +233,12 @@ class DualBench:
             except TimeoutError:
                 self.daemon.kill()
                 await self.daemon.wait()
+        if getattr(self, "table_daemon", None) is not None:
+            try:
+                await asyncio.wait_for(self.table_daemon.wait(), 3)
+            except TimeoutError:
+                self.table_daemon.kill()
+                await self.table_daemon.wait()
         for handle in getattr(self, "_spool_log_handles", []):
             try:
                 handle.close()
@@ -223,13 +250,16 @@ class DualBench:
 
 @asynccontextmanager
 async def dual_bench(ack_timeout="0.6", start=("west",), keep=False,
-                     paper_state=None, raster=None, rework_state=None):
+                     paper_state=None, raster=None, rework_state=None,
+                     table=False):
     import shutil
     from tempfile import mkdtemp
     tmp = mkdtemp(prefix="dual-labels-")
     bench = DualBench(tmp, ack_timeout, paper_state=paper_state, raster=raster,
-                      rework_state=rework_state)
+                      rework_state=rework_state, table=table)
     try:
+        if table:
+            await bench.start_table()
         for name in start:
             await bench.start_printer(name)
         await bench.start_spool()

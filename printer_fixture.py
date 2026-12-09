@@ -14,13 +14,17 @@ from raster import (
     raster_label,
     row_black_counts,
 )
-from wire import encode, identifier, label, serve
+from wire import ProtocolError, encode, exchange, identifier, label, serve
 
 
 class Printer:
-    def __init__(self, name, paper, raster_width=None, raster_black=None):
+    def __init__(self, name, paper, raster_width=None, raster_black=None,
+                 table_socket=None):
         self.name = name
         self.paper = paper
+        # When a shared outfeed table is configured, shared jobs reach paper
+        # only by being admitted to that table's single slot.
+        self.table_socket = table_socket
         # Raster head limits. Both are None in the default text-only fixture;
         # when configured they arrive as a paired --raster-width/--raster-black.
         self.raster_width = raster_width
@@ -66,6 +70,34 @@ class Printer:
         # Per-job token that already reached a terminal state (a physical
         # sheet or a cancellation). A replayed token never ejects again.
         self.terminal_tokens = {}
+        # Jobs designated as shared-table submissions. Their paper exists only
+        # once the shared table admits the sheet into its single slot.
+        self.shared = set()
+
+    async def _place_on_table(self, job, text):
+        """Wait until the shared table admits this sheet.
+
+        Returns the table's item on admission, or None when the table is
+        unreachable or refused/dropped the placement.
+        """
+        try:
+            reply = await exchange(self.table_socket, {
+                "op": "put", "job": job, "printer": self.name,
+                "sheet": self.sheet + 1, "label": text,
+            })
+        except (OSError, TimeoutError, ProtocolError):
+            return None
+        if isinstance(reply, dict) and reply.get("ok") is True:
+            return reply.get("item")
+        return None
+
+    async def _withdraw_from_table(self, job):
+        if self.table_socket is None:
+            return
+        try:
+            await exchange(self.table_socket, {"op": "withdraw", "job": job})
+        except (OSError, TimeoutError, ProtocolError):
+            pass
 
     async def print_label(self, job, text, token=None):
         async with self.motor:
@@ -87,6 +119,32 @@ class Printer:
                     self.terminal_tokens[job] = token
                 self.phases[job] = "canceled"
                 return {"ok": False, "error": "canceled", "token": token}
+            if job in self.shared:
+                # A shared sheet physically exists only after the single-slot
+                # table admits it. The printer stops here (no paper yet); a
+                # cancel while waiting withdraws the placement and frees the
+                # slot for the other machine.
+                if self.table_socket is None:
+                    self.phases[job] = "table_unavailable"
+                    return {"ok": False, "error": "table_unavailable"}
+                self.phases[job] = "waiting_table"
+                admitted = await self._place_on_table(job, text)
+                if (token is not None and (job, token) in self.cancels) or (
+                        token is not None
+                        and self.terminal_tokens.get(job) == token):
+                    await self._withdraw_from_table(job)
+                    if token is not None:
+                        self.terminal_tokens[job] = token
+                    self.phases[job] = "canceled"
+                    return {"ok": False, "error": "canceled", "token": token}
+                if admitted is None:
+                    self.phases[job] = "table_unavailable"
+                    return {"ok": False, "error": "table_unavailable"}
+                if not isinstance(admitted.get("sheet"), int):
+                    self.phases[job] = "table_unavailable"
+                    return {"ok": False, "error": "table_unavailable"}
+                # The table's admission fixes this sheet's physical number.
+                self.sheet = admitted["sheet"] - 1
             self.sheet += 1
             record = {"printer": self.name, "sheet": self.sheet, "job": job, "label": text}
             with self.paper.open("ab") as output:
@@ -228,11 +286,21 @@ class Printer:
         if identifier(job):
             if (operation == "print"
                     and set(message) in ({"op", "job", "label"},
-                                         {"op", "job", "label", "token"})
+                                         {"op", "job", "label", "token"},
+                                         {"op", "job", "label", "token", "shared"},
+                                         {"op", "job", "label", "shared"})
                     and label(message["label"])
-                    and ("token" not in message or identifier(message["token"]))):
+                    and ("token" not in message or identifier(message["token"]))
+                    and ("shared" not in message or type(message["shared"]) is bool)):
+                if message.get("shared") is True:
+                    self.shared.add(job)
                 return await self.print_label(job, message["label"],
                                               message.get("token"))
+            if operation == "shared" and set(message) == {"op", "job"}:
+                # Idempotently designate (or predict) a shared-table job; used
+                # to replay a pending shared placement after a fixture restart.
+                self.shared.add(job)
+                return {"ok": True}
             if operation == "observe" and set(message) == {"op", "job"}:
                 return {"ok": True, "phase": self.phases.get(job, "unseen")}
             if operation == "cancel" and (
@@ -270,6 +338,8 @@ if __name__ == "__main__":
                         help="maximum printable paper width in dots (1..4096)")
     parser.add_argument("--raster-black", type=int, default=None,
                         help="maximum black dots on one print line (0..width)")
+    parser.add_argument("--table-socket", default=None,
+                        help="shared outfeed table control socket for table_submit jobs")
     args = parser.parse_args()
     if not identifier(args.name):
         parser.error("--name must be a valid identifier")
@@ -282,5 +352,6 @@ if __name__ == "__main__":
         if not 0 <= args.raster_black <= args.raster_width:
             parser.error("--raster-black must be within 0..--raster-width")
     printer = Printer(args.name, args.paper,
-                      args.raster_width, args.raster_black)
+                      args.raster_width, args.raster_black,
+                      args.table_socket)
     asyncio.run(serve(args.socket, printer.request))

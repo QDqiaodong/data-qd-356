@@ -5,12 +5,11 @@ With ``--devices`` it runs one worker per printer, supports online switching
 and reconciles every job against the physical paper journals so that each
 job ejects at most one sheet across both machines.
 
-With ``--rework-state DIR`` (two-device mode) it additionally runs the
-durable wrong-label rework protocol (``rework_begin``/``rework_status``/
-``rework_return``): ordinary text identities, pending tasks, paper positions
-and pickups survive a sudden restart; the old sheet stays locked until it is
-scanned back or proven never printed; the corrected replacement prints once
-on its designated machine only after release.
+With ``--paper-state DIR`` the shift-handover batch protocol and with
+``--rework-state DIR`` the durable cross-restart wrong-label rework protocol
+are enabled. With ``--table-socket PATH`` the two printers may share one
+physical outfeed table: ``table_submit`` designates a job for one printer and
+``table_take`` hands the one sheet on the table to a scanner.
 """
 
 import argparse
@@ -58,6 +57,10 @@ REWORK_OBSERVE_TIMEOUT = 0.6
 # A raster print may parse/rotate a multi-megapixel image inside the fixture;
 # the ordinary ack timeout is tuned for tiny text labels and held gates.
 RASTER_COMMAND_TIMEOUT = 15.0
+# How often the spool reads the table's physical state. A ready shared sheet
+# is dispatched on the next snapshot, so it reaches the table well inside the
+# brief's two-second bound from submission or from the slot becoming free.
+TABLE_HEALTH_INTERVAL = 0.05
 
 
 def error(code):
@@ -121,6 +124,14 @@ class Job:
     # (driven exclusively by the rework protocol until released).
     rework_role: str | None = None
     rework_link: str | None = None
+    # Shared outfeed-table submission: the sheet exists only once the table
+    # admits it, and its physical identity is the table's {printer,sheet}.
+    shared: bool = False
+    # Set once the table take has physically removed this shared sheet.
+    taken: bool = False
+    take_result: dict | None = None
+    # Global submission sequence for the independent per-machine table order.
+    seq: int = 0
 
     @property
     def label(self):
@@ -184,7 +195,7 @@ class Device:
 
 class Spool:
     def __init__(self, initial, timeout, devices=None, paper_state=None,
-                 rework_state=None):
+                 rework_state=None, table_socket=None):
         self.timeout = timeout
         self.dual = devices is not None
         self.initial_path = initial
@@ -225,6 +236,16 @@ class Spool:
         # The single global in-flight raster upload. It is owned by exactly
         # one dispatch connection and is discarded on that connection close.
         self.active_upload: Upload | None = None
+        # ``--table-socket PATH`` enables the shared single-slot outfeed table.
+        # ``_table`` is the last snapshot the spool observed; None while the
+        # table process is unreachable.
+        self.table_socket = table_socket
+        self._table = None
+        self._table_tasks = {}
+        self._take_futures = {}
+        self._placement_busy = False
+        self._shared_blocked = {}
+        self._seq = 0
         if self.rework_store is not None:
             self._restore_rework_state()
 
@@ -247,6 +268,9 @@ class Spool:
         if operation == "pickup" and self.dual and \
                 set(message) == {"op", "job", "printer", "sheet", "collector"}:
             return self.pickup(message)
+        if self.table_socket is not None and operation in (
+                "table_submit", "table_take"):
+            return await self._table_request(message, operation)
         if self.dual and operation == "kit_submit":
             return self.kit_submit(message)
         if self.dual and operation == "kit_status" and set(message) == {"op", "kit"}:
@@ -260,6 +284,9 @@ class Spool:
         if self.rework_store is not None and operation in (
                 "rework_begin", "rework_status", "rework_return"):
             return self._rework_request(message, operation)
+        if operation in ("table_submit", "table_take"):
+            # These entrances only exist with a configured shared table.
+            return error("bad_request")
         job_id = message.get("job")
         if not identifier(job_id):
             return error("bad_request")
@@ -278,6 +305,9 @@ class Spool:
                 or (self.dual and priority not in (None, "rush")):
             return error("bad_request")
         if job:
+            if job.shared:
+                # The shared-table identity is bound to its table entrance.
+                return error("job_conflict")
             if job.rework_role == "replacement":
                 # A correction identity is reserved and driven by the rework
                 # protocol; the ordinary submit entrance never admits or
@@ -387,7 +417,7 @@ class Spool:
         self.rework_store.jobs = {
             job_id: self._job_snapshot(job)
             for job_id, job in self.jobs.items()
-            if job.kit is None and job.raster is None
+            if job.kit is None and job.raster is None and not job.shared
         }
         self.rework_store.reworks = self.reworks
         try:
@@ -852,6 +882,384 @@ class Spool:
                 return
             loop.create_task(self._abort_device_sessions(upload))
 
+    # ---------------------------------------------------------- shared table
+
+    async def _table_request(self, message, operation):
+        if operation == "table_submit":
+            return self.table_submit(message)
+        return await self.table_take(message)
+
+    def table_submit(self, message):
+        if not isinstance(message, dict) or set(message) != {
+                "op", "job", "label", "printer"}:
+            return error("bad_request")
+        job_id, label_text, printer = (
+            message["job"], message["label"], message["printer"])
+        if not (identifier(job_id) and label(label_text) and identifier(printer)):
+            return error("bad_request")
+        if printer not in self.devices:
+            return error("bad_request")
+        job = self.jobs.get(job_id)
+        if job is not None:
+            # The same identity with the same content and machine is the
+            # original submission retried: it never consumes a new sheet.
+            if job.shared and job.label_text == label_text and job.target == printer:
+                return job.response()
+            return error("job_conflict")
+        if self.active >= MAX_ACTIVE or len(self.jobs) >= MAX_JOBS:
+            return error("queue_full")
+        job = Job(job_id, label_text, target=printer, shared=True,
+                  seq=self._next_seq())
+        self.jobs[job_id] = job
+        self.active += 1
+        # A shared job is never queued on a device worker: it is placed only
+        # through this spool's table scheduling, which lets the two machines
+        # keep independent submission order while sharing one slot. A sheet
+        # already physically on the table (e.g. a retry after a spool restart)
+        # is adopted from the latest snapshot immediately.
+        return job.response()
+
+
+    def _next_seq(self):
+        self._seq += 1
+        return self._seq
+
+    # --- shared placement -------------------------------------------------
+
+    def _table_item_is_pending(self, job_id):
+        return job_id in self._table_tasks
+
+    def _table_head(self, name):
+        waiting = [job for job in self.jobs.values()
+                   if job.shared and job.target == name
+                   and not job.taken and self.physical.get(job.job) is None]
+        if not waiting:
+            return None
+        waiting.sort(key=lambda job: job.seq)
+        return waiting[0]
+
+    def _shared_attempt_live(self, job):
+        """An attempt of this shared job may still be sitting in the printer."""
+        if job.job in self.physical or job.taken:
+            return False
+        if job.state not in ("printing", "uncertain"):
+            return False
+        device = self.devices.get(job.target)
+        return device is not None and job.last_attempt_gen == device.generation
+
+    def _shared_head_free(self, name):
+        """True when this machine may supply a shared sheet right now.
+
+        The head of each machine is chosen by that machine's own submission
+        order. A machine whose head has already reached the table (waiting for
+        a take), whose earlier attempt may still be in the printer, or whose
+        live process is stopped in an earlier ordinary command cannot compete
+        for the free slot.
+        """
+        device = self.devices.get(name)
+        if device is None or not device.online:
+            return False
+        head = self._table_head(name)
+        if head is None:
+            return False
+        if self.physical.get(head.job) is not None or head.taken:
+            return False
+        if self._table_item_is_pending(head.job):
+            return False
+        if self._shared_attempt_live(head):
+            return False
+        return not self._device_blocked_for_shared(device)
+
+    def _device_blocked_for_shared(self, device):
+        """Whether an earlier command may still be sitting in this printer.
+
+        A machine whose ordinary/raster/kit command is still held before
+        output, or whose print acknowledgement is missing so the sheet may
+        still emerge, cannot supply the shared slot. As soon as the sheet
+        appears in either paper book (or the fixture restarts, clearing the
+        attempt) the machine is eligible again.
+        """
+        for job in self.jobs.values():
+            if job.shared or job.target != device.name:
+                continue
+            if job.in_flight:
+                return True
+            if job.state == "uncertain" and job.job not in self.physical:
+                return True
+        return False
+
+    def choose_shared(self):
+        """Pick the shared job that should physically enter a free table now.
+
+        Each machine offers its own oldest waiting shared job; the two offers
+        compete by their original submission order. A machine stopped in an
+        earlier command (a held gate before output or a stranded print
+        acknowledgement) simply has no offer, so it can never occupy a free
+        table. Returns the chosen Job or None.
+        """
+        if self.table_socket is None or not self.dual:
+            return None
+        table = self._table
+        if table is None or table.get("item") is not None:
+            return None
+        offers = []
+        for name in self.order:
+            if not self._shared_head_free(name):
+                continue
+            head = self._table_head(name)
+            if head is not None:
+                offers.append(head)
+        if not offers:
+            return None
+        offers.sort(key=lambda job: job.seq)
+        return offers[0]
+
+    def _promote_shared(self):
+        """Have a free table admit the chosen shared sheet.
+
+        Called on every table snapshot while there is a free slot, so a
+        promotion happens within a couple of table health intervals of the
+        submission (or of the slot emptying).
+        """
+        job = self.choose_shared()
+        if job is None:
+            return
+        if job.job in self._table_tasks or self._placement_busy:
+            # Only one placement may compete for the one slot at a time.
+            return
+        self._placement_busy = True
+        self._table_tasks[job.job] = "starting"
+        task = asyncio.create_task(self._table_place(job))
+        self._table_tasks[job.job] = task
+        task.add_done_callback(
+            lambda _done, key=job.job: self._drop_placement(key))
+
+    def _drop_table_task(self, job_id):
+        self._table_tasks.pop(job_id, None)
+
+    def _drop_placement(self, job_id):
+        self._table_tasks.pop(job_id, None)
+        self._placement_busy = False
+
+    async def _table_place(self, job):
+        device = self.devices[job.target]
+        if self._shared_attempt_live(job):
+            # This printer process may still hold an earlier shared attempt
+            # for the job; never send a second one into the same process.
+            return
+        job.attempts += 1
+        token = f"a{job.attempts}"
+        job.in_flight = True
+        job.state = "printing"
+        job.last_attempt_gen = device.generation
+        reply = await self._call(device.socket,
+                                 {"op": "print", "job": job.job,
+                                  "label": job.label_text,
+                                  "token": token, "shared": True},
+                                 timeout=max(self.timeout, 3.0))
+        job.in_flight = False
+        if job.taken or job.state == "printed" or job.job in self.physical:
+            return
+        if (isinstance(reply, dict) and reply.get("ok") is True
+                and reply.get("job") == job.job
+                and reply.get("printer") == device.name
+                and type(reply.get("sheet")) is int and reply["sheet"] > 0):
+            self._observe_shared_placement(job, {
+                "printer": reply["printer"], "sheet": reply["sheet"],
+                "job": job.job, "label": job.label_text})
+            return
+        if isinstance(reply, dict) and reply.get("error") in (
+                "table_unavailable", "duplicate", "bad_request", "canceled"):
+            # Definitely not placed (or the attempt was neutralized): safe to
+            # try again with a fresh token at the next free slot. (A canceled
+            # token is terminal in the fixture, but a new token is a new
+            # attempt and only real paper makes it terminal.)
+            job.state = "queued"
+            job.last_attempt_gen = -1
+            return
+        if isinstance(reply, dict):
+            # A structured error this spool did not expect: treat it as a
+            # failed attempt, not as an uncertain one that may still land.
+            job.state = "queued"
+            job.last_attempt_gen = -1
+            return
+        # Held or unanswered: the sheet may still land. The table snapshot
+        # converges a real placement; otherwise the attempt is not retried
+        # inside the same printer process (a restart clears the generation).
+        job.state = "uncertain"
+
+    def _observe_shared_placement(self, job, item):
+        """The table admitted this sheet as the current physical item."""
+        printer, sheet = item["printer"], item["sheet"]
+        record = {"printer": printer, "sheet": sheet, "label": job.label_text}
+        if job.job not in self.physical:
+            self.physical[job.job] = record
+        job.receipt = {"printer": printer, "sheet": sheet}
+        self._finalize(job, {"printer": printer, "sheet": sheet})
+
+    # --- shared take ------------------------------------------------------
+
+    async def table_take(self, message):
+        if not isinstance(message, dict) or set(message) != {
+                "op", "job", "printer", "sheet", "collector"}:
+            return error("bad_request")
+        job_id, printer = message["job"], message["printer"]
+        sheet, collector = message["sheet"], message["collector"]
+        if not (identifier(job_id) and identifier(printer)
+                and identifier(collector) and type(sheet) is int and sheet > 0):
+            return error("bad_request")
+        job = self.jobs.get(job_id)
+        if job is None or not job.shared:
+            return error("unknown_job")
+        if job.receipt is None:
+            # A sheet that is physically on the table is "in" already even
+            # if the next health snapshot has not yet reached this spool.
+            await self._refresh_table()
+        if job.receipt is None:
+            return error("not_ready")
+        if job.receipt["printer"] != printer or job.receipt["sheet"] != sheet:
+            return error("wrong_sheet")
+        if job.collector is not None and job.collector != collector:
+            return error("picked_up")
+        # The first correct scan claims this one physical sheet. The removal
+        # is performed exactly once in a background task, so a dropped
+        # connection or a late reply can neither undo the success nor cause a
+        # second removal; every retry of the winner awaits the same outcome.
+        if job.collector is None:
+            job.collector = collector
+        result = {"ok": True, "job": job_id, "printer": printer,
+                  "sheet": sheet, "collector": job.collector}
+        return await asyncio.shield(self._take_future(job, result))
+
+    def _take_future(self, job, result):
+        future = self._take_futures.get(job.job)
+        if future is None:
+            future = asyncio.get_running_loop().create_future()
+            self._take_futures[job.job] = future
+            asyncio.create_task(self._run_take(job, result, future))
+        return future
+
+    async def _run_take(self, job, result, future):
+        """Perform the one physical removal and settle every waiter."""
+        printer, sheet = result["printer"], result["sheet"]
+        token = f"t{job.seq}"
+        reply = await self._call(self.table_socket, {
+            "op": "take", "job": job.job, "printer": printer,
+            "sheet": sheet, "collector": result["collector"],
+            "token": token}, timeout=None)
+        if reply is None:
+            # No usable reply. Converge from the table's ledger / an
+            # idempotent retry; never issue a second distinct removal.
+            state = await self._table_call({"op": "state"}, timeout=None)
+            if state is not None:
+                self._table_scan(state)
+            if not job.taken:
+                retry = await self._table_call({
+                    "op": "take", "job": job.job, "printer": printer,
+                    "sheet": sheet, "collector": result["collector"],
+                    "token": token}, timeout=None)
+                if isinstance(retry, dict) and retry.get("ok") is True:
+                    job.taken = True
+                    job.take_result = dict(result)
+            if not job.taken:
+                # The removal is not known to have happened; release the
+                # claim so the sheet can be scanned again.
+                job.collector = None
+                self._take_futures.pop(job.job, None)
+                if not future.done():
+                    future.set_result(error("not_ready"))
+                return
+        else:
+            job.taken = True
+            if job.take_result is None:
+                job.take_result = dict(result)
+        if job.take_result is None:
+            job.take_result = dict(result)
+        if not future.done():
+            future.set_result(dict(job.take_result))
+        await self._refresh_table()
+        self._promote_shared()
+
+    async def _refresh_table(self):
+        reply = await self._table_call({"op": "state"})
+        if reply is not None:
+            self._table_scan(reply)
+
+    # --- table observation ------------------------------------------------
+
+    async def _call(self, path, message, timeout=None):
+        try:
+            return await asyncio.wait_for(
+                exchange(path, message),
+                timeout if timeout is not None else self.timeout)
+        except (OSError, TimeoutError, ProtocolError):
+            return None
+
+    async def _table_call(self, message, timeout=None):
+        return await self._call(self.table_socket, message, timeout)
+
+    def _table_scan(self, snapshot):
+        if not isinstance(snapshot, dict) or snapshot.get("ok") is not True:
+            return
+        self._table = snapshot
+        item = snapshot.get("item")
+        if isinstance(item, dict):
+            self._observe_table_item(item)
+        ledger = snapshot.get("ledger") or {}
+        if isinstance(ledger, dict):
+            for job_id, entry in ledger.items():
+                job = self.jobs.get(job_id)
+                if job is None or not job.shared or not isinstance(entry, dict):
+                    continue
+                self._observe_table_take(job, entry)
+        self._promote_shared()
+
+    def _observe_table_item(self, item):
+        job_id = item.get("job")
+        if not identifier(job_id):
+            return
+        job = self.jobs.get(job_id)
+        if job is None or not job.shared:
+            return
+        if job.taken:
+            return
+        if job.state == "printed" and job.receipt is not None:
+            return
+        if job.job in self.physical and job.receipt is not None:
+            return
+        self._observe_shared_placement(job, item)
+
+    def _observe_table_take(self, job, entry):
+        printer, sheet = entry.get("printer"), entry.get("sheet")
+        if not identifier(printer) or type(sheet) is not int or sheet <= 0:
+            return
+        if job.receipt is None:
+            # The ledger proves the sheet was admitted and then removed.
+            self._observe_shared_placement(
+                job, {"printer": printer, "sheet": sheet, "job": job.job,
+                      "label": job.label_text})
+        job.taken = True
+        collector = entry.get("collector")
+        if isinstance(collector, str):
+            if job.collector is None:
+                job.collector = collector
+        if job.take_result is None and job.collector is not None:
+            job.take_result = {"ok": True, "job": job.job, "printer": printer,
+                               "sheet": sheet, "collector": job.collector}
+
+    async def _table_health_loop(self):
+        while not self._shutdown.is_set():
+            await asyncio.sleep(TABLE_HEALTH_INTERVAL)
+            reply = await self._table_call({"op": "state"},
+                                           timeout=TABLE_HEALTH_INTERVAL)
+            if reply is not None:
+                self._table_scan(reply)
+            else:
+                self._table = None
+            await self._refresh_devices()
+
+    # ------------------------------------------------------------------ devices
+
     async def _refresh_devices(self):
         for device in self.devices.values():
             reachable = await self._probe(device)
@@ -1095,7 +1503,7 @@ class Spool:
         if kit is not None and kit.printer == old_device.name:
             await self._migrate_kit(kit, old_device, target)
         for job in list(self.jobs.values()):
-            if job.kit is not None or job.raster is not None \
+            if job.kit is not None or job.raster is not None or job.shared \
                     or job.state == "printed" or job.state == "canceled" \
                     or self._rework_job_blocked(job) or job.job in self.physical:
                 # A raster job's device and orientation were fixed at
@@ -1188,6 +1596,9 @@ class Spool:
             # Kit members, their loose sheets and spoiled prefixes can never
             # be collected through the single-sheet entrance.
             return error("kit_only")
+        if job.shared:
+            # A shared-table sheet is handed over only through table_take.
+            return error("table_only")
         if self.rework_store is not None and job_id in self.reworks:
             # A rework original's physical sheet is locked: it must be swept
             # back through rework_return (or proven never printed) before the
@@ -1488,7 +1899,18 @@ class Spool:
                 if kit.state == "pending" and kit.printer == device.name:
                     for job_id in kit.members:
                         self.jobs[job_id].last_attempt_gen = -1
+        if self.table_socket is not None:
+            for job in self.jobs.values():
+                if not job.shared or job.taken or job.job in self.physical:
+                    continue
+                # A restarted printer process no longer holds the old shared
+                # attempt; it can be placed again with a fresh token. The
+                # table's idempotent guard prevents a duplicate physical sheet.
+                job.in_flight = False
+                job.state = "queued"
         for job in self.jobs.values():
+            if job.shared:
+                continue
             if job.state == "printed" or job.state == "canceled" \
                     or job.job in self.physical or self._rework_job_blocked(job):
                 # Rework originals are locked forever and unreleased
@@ -1708,6 +2130,9 @@ class Spool:
             device.offered.discard(job.job)
             if job.state == "printed" or job.job in self.physical:
                 continue
+            if job.shared:
+                # A shared job is placed only by the table scheduler.
+                continue
             if job.state == "canceled" or self._rework_job_blocked(job):
                 # Locked rework originals and unreleased corrections are never
                 # sent to a printer, even if a stale queue entry reaches a worker.
@@ -1819,6 +2244,9 @@ class Spool:
             if self.rework_store is not None:
                 rework_loop = asyncio.create_task(self._rework_loop())
                 all_tasks.append(rework_loop)
+            if self.table_socket is not None:
+                table_loop = asyncio.create_task(self._table_health_loop())
+                all_tasks.append(table_loop)
             try:
                 await serve(socket_path, self.request)
             finally:
@@ -1866,7 +2294,7 @@ def load_devices(path, initial_socket):
 async def main(args):
     devices = args.devices if isinstance(args.devices, list) else None
     spool = Spool(args.device, args.ack_timeout, devices, args.paper_state,
-                  args.rework_state)
+                  args.rework_state, args.table_socket)
     await spool.run(args.socket)
 
 
@@ -1885,6 +2313,10 @@ if __name__ == "__main__":
         help="directory for durable rework state (enables rework_begin/status/return "
              "and cross-restart retention of ordinary text jobs and rework records)",
     )
+    parser.add_argument(
+        "--table-socket", default=None,
+        help="shared outfeed table control socket (enables table_submit/table_take)",
+    )
     args = parser.parse_args()
     if not math.isfinite(args.ack_timeout) or args.ack_timeout <= 0:
         parser.error("--ack-timeout must be finite and positive")
@@ -1892,6 +2324,8 @@ if __name__ == "__main__":
         parser.error("--paper-state requires --devices (the two-machine spool)")
     if args.rework_state is not None and not args.devices:
         parser.error("--rework-state requires --devices (the two-machine spool)")
+    if args.table_socket is not None and not args.devices:
+        parser.error("--table-socket requires --devices (the two-machine spool)")
     if args.devices:
         try:
             args.devices = load_devices(args.devices, args.device)
